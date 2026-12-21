@@ -40,12 +40,14 @@ size_t available_vram() {
 struct Page {
     Matrix matrix;
     bool host;
+    const void *cached = nullptr;
 };
 
 struct Layer {
     const float *pre, *post, *qn, *kn;
     Matrix q, k, v, proj, gate, up, down;
     Matrix streamed;
+    const void *cached_tail = nullptr;
     size_t copy_bytes;
     void *cache;
     bool host_cache = false;
@@ -435,7 +437,7 @@ struct Engine::Impl {
         if (!evict && (!spilled || free < restore_threshold)) return;
         bool changed = false;
         for (auto &page : head) {
-            if (page.host == evict) continue;
+            if (page.cached || page.host == evict) continue;
             auto &m = page.matrix;
             const size_t bytes = m.rows * ggml_row_size(m.type, m.width);
             if (evict && available_vram() >= reserve) break;
@@ -466,8 +468,9 @@ struct Engine::Impl {
     void project_head(int outputs) {
         int offset = 0;
         for (const auto &page : head) {
-            const Matrix &m = page.matrix;
-            if (!page.host) {
+            Matrix m = page.matrix;
+            if (page.cached) m.data = page.cached;
+            if (!page.host || page.cached) {
                 mat.run(m, logits + offset, outputs, false, vocab_size);
             } else {
                 // Attention scratch is idle now. Stage contiguous transfers
@@ -488,6 +491,8 @@ struct Engine::Impl {
     // growing does not require a second copy of the model or its entire KV.
     void restore_cache() {
         if (parked) {
+            for (auto &l : layers) l.cached_tail = nullptr;
+            for (auto &page : head) page.cached = nullptr;
             parked->restore_arena();
             eagle = std::move(parked);
         }
@@ -512,6 +517,29 @@ struct Engine::Impl {
             if (l.host_cache) host_layers[i - gpu_caches] = i;
         }
     }
+    // When the predictor is idle, prefer caching weight transfers that
+    // serialize with attention. KV copies can overlap the preceding layers.
+    size_t cache_weights(char *dst, size_t budget) {
+        size_t used = 0;
+        auto copy = [&](const Matrix &m, size_t bytes) {
+            char *p = dst + used;
+            check(cudaMemcpyAsync(p, m.data, bytes, cudaMemcpyHostToDevice, s));
+            used += bytes;
+            return p;
+        };
+        size_t tails = 0;
+        for (auto &l : layers) tails += l.copy_bytes;
+        if (tails && tails <= budget)
+            for (auto &l : layers) l.cached_tail = copy(l.streamed, l.copy_bytes);
+        for (auto &page : head) {
+            if (!page.host) continue;
+            const auto &m = page.matrix;
+            const size_t bytes = m.rows * ggml_row_size(m.type, m.width);
+            if (bytes <= budget - used) page.cached = copy(m, bytes);
+        }
+        if (used) check(cudaStreamSynchronize(s));
+        return used;
+    }
     void extend_cache(int capacity) {
         const size_t bytes = kv_bytes(capacity, cfg.kv);
         const size_t original = kv_bytes(initial_context, cfg.kv);
@@ -534,14 +562,19 @@ struct Engine::Impl {
         // and all target computations active. No new device allocation here.
         char *borrowed = nullptr;
         const int missing = blocks - gpu_caches;
-        if (cfg.fast && eagle && missing && (missing + 1) * bytes >= 192 * MiB && eagle->arena_bytes() >= bytes) {
+        const size_t traffic = spilled + (missing + int(gpu_caches > 0)) * bytes;
+        if (cfg.fast && eagle && missing && traffic >= 192 * MiB && eagle->arena_bytes() >= bytes) {
             check_host_memory(eagle->arena_bytes());
             borrowed = static_cast<char *>(eagle->lend_arena());
-            const int slots = int(eagle->arena_bytes() / bytes) + int(!helper_host);
-            gpu_caches += std::min(missing, slots);
             parked = std::move(eagle);
-            std::fprintf(stderr, "Using predictor storage for %d KV layers, history drafting active\n",
-                         std::min(missing, slots));
+            const size_t cached = cache_weights(borrowed, parked->arena_bytes() - bytes);
+            borrowed += cached;
+            const int slots = int((parked->arena_bytes() - cached) / bytes) + int(!helper_host);
+            gpu_caches += std::min(missing, slots);
+            std::fprintf(
+                stderr,
+                "Using predictor storage for %d KV layers and %.1f MiB of weights, history drafting active\n",
+                std::min(missing, slots), double(cached) / MiB);
         }
         auto slot = [&](int i) {
             if (i < existing) return base_gpu + i * bytes;
@@ -627,13 +660,14 @@ struct Engine::Impl {
         const bool pipeline = cfg.context > initial_context && cache_stage && outputs == n;
         int staged = 0;
         if (pipeline) prefetch_kv(staged);
-        if (res.copies) check(cudaEventRecord(res.consumed[0], s));
+        const bool stream_weights = res.copies && !layers.front().cached_tail;
+        if (stream_weights) check(cudaEventRecord(res.consumed[0], s));
         for (int i = 0; i < blocks; i++) {
             const auto &l = layers[i];
             // Only keys and values survive the last layer of a non-final
             // prompt chunk. Avoid starting a copy we would never consume.
             const bool cache_only = i == blocks - 1 && !outputs;
-            if (res.copies && !cache_only) {
+            if (stream_weights && !cache_only) {
                 // Slot i%2 is free after layer i-2 consumes it. This fork
                 // and join are part of the captured decode graph as well.
                 check(cudaStreamWaitEvent(res.copies, res.consumed[std::max(0, i - 1)]));
@@ -677,14 +711,14 @@ struct Engine::Impl {
             const bool join = res.copies && n > verify_max;
             if (!join) mat.run(l.down, x, n, true, hidden);
             if (res.copies) {
-                check(cudaStreamWaitEvent(s, res.ready[i]));
+                if (stream_weights) check(cudaStreamWaitEvent(s, res.ready[i]));
                 auto part = l.streamed;
-                part.data = buffers[i % 2];
+                part.data = stream_weights ? buffers[i % 2] : l.cached_tail;
                 if (join)
                     mat.run(l.down, x, n, true, hidden, &part);
                 else
                     mat.run(part, x + l.down.rows, n, true, hidden);
-                check(cudaEventRecord(res.consumed[i + 1], s));
+                if (stream_weights) check(cudaEventRecord(res.consumed[i + 1], s));
             }
             // DeepStack adds a distinct vision feature after each of the first three layers.
             if (image && i < 3) add_feature(x, features + i * n * hidden, n, s);
