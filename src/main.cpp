@@ -140,15 +140,16 @@ Tokens tokenize(const Options &o, const qvl::Tokenizer &tok) {
     return ids;
 }
 
-// History is append-only. A 4-gram index proposes an earlier continuation,
+// History is append-only. A bigram index proposes an earlier continuation,
 // and an exact suffix check selects among the most recent occurrences.
 struct Lookup {
     const Tokens &history;
     std::unordered_multimap<uint64_t, int> hits;
-    int indexed = 4;
+    static constexpr int suffix = 2;
+    int indexed = suffix;
     uint64_t hash(int end) const {
         uint64_t key = 0;
-        for (int i = end - 4; i < end; i++) key = key * 1000003 + history[i];
+        for (int i = end - suffix; i < end; i++) key = key * 1000003 + history[i];
         return key;
     }
     Tokens propose(int limit) {
@@ -163,13 +164,18 @@ struct Lookup {
         for (; it != stop && tried++ < 16; ++it) {
             int j = it->second, len = 0;
             while (len < j && len < 64 && history[end - 1 - len] == history[j - 1 - len]) ++len;
-            if (len >= 4 && len > best) {
+            if (len >= suffix && len > best) {
                 best = len;
                 from = j;
             }
         }
         if (!best) return {};
-        if (best < 6) limit = std::min(2, limit);
+        // A short match often predicts just punctuation. Verify one token
+        // for those hits and widen the window on longer runs.
+        if (best < 4)
+            limit = 1;
+        else if (best < 6)
+            limit = std::min(3, limit);
         Tokens out;
         for (int i = 0; i < limit; i++) out.push_back(history[from + i % (end - from)]);
         return out;
@@ -225,7 +231,7 @@ void run(qvl::Engine &engine, const qvl::Tokenizer &tok, const Options &o, const
         proposed += draft.size();
         if (good < int(draft.size())) {
             engine.keep_verified(good + 1); // anchor and accepted proposals
-            if (good == 0) cooldown = 8;
+            if (good == 0) cooldown = 2;
         }
         for (int j = 0; j <= good && more; j++) more = emit(next[j]);
     }

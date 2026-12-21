@@ -1,0 +1,65 @@
+"""Measure complete responses, checking the edit and structured output after every run."""
+
+import argparse
+import json
+from pathlib import Path
+import re
+from statistics import median
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def check_response(name, source, output):
+    if name == "rename":
+        original = source.split(b"\n\n", 1)[1]
+        if output != original.replace(b"inventory", b"stock"):
+            raise ValueError("Expected exactly the requested rename")
+        return
+
+    records = json.loads(output)
+    if not isinstance(records, list) or len(records) != 10:
+        raise ValueError("Expected an array of ten stations")
+    numbers = {"latitude", "longitude", "elevation_m"}
+    for row in records:
+        if (not isinstance(row, dict) or set(row) != {"city", "state"} | numbers
+                or not all(isinstance(row[k], str) and row[k] for k in ("city", "state"))
+                or not all(type(row[k]) in (int, float) for k in numbers)
+                or not -90 <= row["latitude"] <= 90 or not -180 <= row["longitude"] <= 180):
+            raise ValueError(f"Unexpected station schema or coordinates: {row}")
+    if len({row["city"] for row in records}) != len(records):
+        raise ValueError("Expected ten different cities")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--build", type=Path, default=ROOT / "build")
+    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--kv", type=int, choices=(4, 8, 16), default=8)
+    parser.add_argument("--compact", action="store_true")
+    parser.add_argument("--task", choices=("rename", "stations"))
+    args = parser.parse_args()
+    if args.repeats < 1:
+        parser.error("--repeats must be positive")
+    for name in ([args.task] if args.task else ["rename", "stations"]):
+        prompt = ROOT / "tests/prompts" / (name + ".txt")
+        for draft in (0, 7):
+            rates = []
+            command = [args.build.resolve() / "bin/qvl", "-f", prompt, "-c", "2048",
+                       "--kv", str(args.kv), "--draft", str(draft), "-n", "512" if name == "rename" else "1024"]
+            if args.compact:
+                command.append("--compact")
+            for _ in range(args.repeats):
+                run = subprocess.run(command, cwd=ROOT, capture_output=True)
+                stats = run.stderr.decode()
+                match = re.search(r"^run=.* decode=([\d.]+) .*", stats, re.M)
+                if run.returncode or not match:
+                    raise SystemExit(stats)
+                check_response(name, prompt.read_bytes(), run.stdout)
+                print(name, match[0], flush=True)
+                rates.append(float(match[1]))
+            print(f"PASS {name} draft={draft} median={median(rates):.2f} tok/s", flush=True)
+
+
+if __name__ == "__main__":
+    main()

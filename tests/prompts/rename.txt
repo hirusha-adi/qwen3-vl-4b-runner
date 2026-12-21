@@ -1,0 +1,38 @@
+Rename the variable inventory to stock everywhere in this Python file. Return the complete updated file as plain Python, without Markdown fences or commentary. Preserve all other characters.
+
+from collections import Counter
+
+
+class Warehouse:
+    def __init__(self):
+        self.inventory = Counter()
+        self.reserved = Counter()
+
+    def receive(self, sku, count):
+        if count <= 0:
+            raise ValueError("Expected a positive quantity")
+        self.inventory[sku] += count
+
+    def available(self, sku):
+        return self.inventory[sku] - self.reserved[sku]
+
+    def reserve(self, sku, count):
+        if not 0 < count <= self.available(sku):
+            raise ValueError("Insufficient units")
+        self.reserved[sku] += count
+
+    def ship(self, sku, count):
+        if not 0 < count <= self.reserved[sku]:
+            raise ValueError("Missing reservation")
+        self.reserved[sku] -= count
+        self.inventory[sku] -= count
+
+    def value(self, prices):
+        return sum(prices[sku] * n for sku, n in self.inventory.items())
+
+    def report(self):
+        return {
+            sku: (n, self.reserved[sku], self.available(sku))
+            for sku, n in sorted(self.inventory.items())
+            if n > 0
+        }

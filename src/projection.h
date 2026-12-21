@@ -26,7 +26,7 @@ struct Projection {
     void *tile;  // transient dequantized weight tile
     int tile_bytes;
     void prepare(const float *x, int width, int n);
-    // For one token, write Q8_1 directly. Only larger batches use norm.
+    // Write Q8_1 directly for decode and draft verification. Only prefill uses norm.
     void norm_prepare(const float *x, const float *scale, float *norm, int n);
     void run(const Matrix &m, float *y, int n, bool add = false, int stride = 0);
     void ffn(const Matrix &gate, const Matrix &up, float *y, float *tmp, int n);

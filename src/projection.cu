@@ -16,17 +16,21 @@ template <bool packets> __device__ __forceinline__ void store_q8(float val, bloc
     const int q = max_abs == 0.f ? 0 : int(roundf(val / scale));
     const int sum = warp_reduce_sum<32, true>(q);
     if constexpr (packets) {
-        const int j = i % k;
-        auto *col = reinterpret_cast<int8_t *>(y + gridDim.x * (blockDim.x / 32)) + (i / k) * (k + k / 4);
-        col[j] = q;
+        // Interleave 16-byte slices of paired activation groups. Every lane
+        // consumes one aligned 32-byte load and its preconverted metadata.
+        const int j = i - blockIdx.y * k;
+        const int dst = (j & ~48) | ((j & 16) << 1) | ((j & 32) >> 1);
+        auto *col = reinterpret_cast<int8_t *>(y + gridDim.y * (k / 32)) + blockIdx.y * (k + k / 2);
+        col[dst] = q;
         const int partial = warp_reduce_sum<16>(q);
-        if (j % 16 == 0) reinterpret_cast<half2 *>(col + k)[j / 16] = make_half2(scale, partial);
+        if (j % 16 == 0)
+            reinterpret_cast<float2 *>(col + k)[dst / 16] = make_float2(__half2float(__float2half(scale)), partial);
     }
     y[i / 32].qs[i % 32] = q;
     if (i % 32 == 0) y[i / 32].ds = make_half2(scale, scale * sum);
 }
 template <bool packets> __global__ void quant8(const float *x, block_q8_1 *y, int k) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int i = blockIdx.y * k + blockIdx.x * blockDim.x + threadIdx.x;
     store_q8<packets>(x[i], y, i, k);
 }
 __global__ void cast16(const float *x, half *y) {
@@ -120,17 +124,24 @@ __global__ void gemv4(const void *w, const char *__restrict__ x, float *__restri
 #pragma unroll 2
     for (int b = lane / 8; b < K / 256; b += 4) {
         const int block = row * (K / 256) + b;
-        const int off = b * 16 + 4 * (packet / 2) + (packet & 1);
+        const int off = b * 8 + packet;
         Packet gate(w, block, packet);
         Packet other(swiglu ? up : w, block, packet);
 #pragma unroll
         for (int i = 0; i < N; i++) {
-            const char *col = x + i * (K + K / 4);
-            const int4 *q = reinterpret_cast<const int4 *>(col) + off;
-            const half2 *meta = reinterpret_cast<const half2 *>(col + K) + off;
-            float2 a = __half22float2(meta[0]), v = __half22float2(meta[2]);
-            g[i] += gate.eval(q[0], q[2], a, v);
-            if constexpr (swiglu) u[i] += other.eval(q[0], q[2], a, v);
+            const char *col = x + i * (K + K / 2);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && CUDART_VERSION >= 13000
+            const auto pair = reinterpret_cast<const ulonglong4_32a *>(col)[off];
+            const int4 lo = make_int4(pair.x, pair.x >> 32, pair.y, pair.y >> 32);
+            const int4 hi = make_int4(pair.z, pair.z >> 32, pair.w, pair.w >> 32);
+#else
+            const int4 *q = reinterpret_cast<const int4 *>(col) + off * 2;
+            const int4 lo = q[0], hi = q[1];
+#endif
+            const float4 m = reinterpret_cast<const float4 *>(col + K)[off];
+            const float2 a = make_float2(m.x, m.y), v = make_float2(m.z, m.w);
+            g[i] += gate.eval(lo, hi, a, v);
+            if constexpr (swiglu) u[i] += other.eval(lo, hi, a, v);
         }
     }
 #pragma unroll
@@ -148,27 +159,33 @@ template <ggml_type T, int K, bool swiglu>
 void launch(const Matrix &m, const block_q8_1 *x, float *y, int n, int stride, bool add, cudaStream_t s,
             const void *up = nullptr) {
     constexpr int warps = 4;
-    for (int i = 0; i < n;) {
-        auto go = [&]<int N>() {
-            if constexpr (T == GGML_TYPE_Q4_K && N >= 2) {
-                const char *cols = reinterpret_cast<const char *>(x + n * (K / 32));
-                gemv4<K, N, swiglu><<<m.rows / warps, 32 * warps, 0, s>>>(m.data, cols + i * (K + K / 4),
-                                                                          y + i * stride, stride, add, up);
-            } else
-                gemv<T, K, N, swiglu><<<m.rows / warps, 32 * warps, 0, s>>>(m.data, x + i * (K / 32),
-                                                                            y + i * stride, stride, add, up);
-            i += N;
-        };
-        if (n - i == 8)
-            go.template operator()<8>();
-        else if (n - i >= 4)
-            go.template operator()<4>();
-        else if (n - i == 3)
-            go.template operator()<3>();
-        else if (n - i == 2)
-            go.template operator()<2>();
-        else
-            go.template operator()<1>();
+    // Read each weight only once even when the draft is 5, 6 or 7 tokens.
+    auto go = [&]<int N>() {
+        if constexpr (T == GGML_TYPE_Q4_K && N >= 2) {
+            const char *cols = reinterpret_cast<const char *>(x + N * (K / 32));
+            gemv4<K, N, swiglu><<<m.rows / warps, 32 * warps, 0, s>>>(m.data, cols, y, stride, add, up);
+        } else
+            gemv<T, K, N, swiglu><<<m.rows / warps, 32 * warps, 0, s>>>(m.data, x, y, stride, add, up);
+    };
+    switch (n) {
+    case 1:
+        return go.template operator()<1>();
+    case 2:
+        return go.template operator()<2>();
+    case 3:
+        return go.template operator()<3>();
+    case 4:
+        return go.template operator()<4>();
+    case 5:
+        return go.template operator()<5>();
+    case 6:
+        return go.template operator()<6>();
+    case 7:
+        return go.template operator()<7>();
+    case 8:
+        return go.template operator()<8>();
+    default:
+        throw std::logic_error("Invalid verification width");
     }
 }
 __global__ void add_feature_kernel(float *x, const float *feature) {
@@ -180,11 +197,13 @@ __global__ void activation(float *gate, const float *up) {
     float g = gate[i];
     gate[i] = g / (1.f + __expf(-g)) * up[i];
 }
-template <bool pack>
+template <bool pack, bool packets = false>
 __global__ void norm_kernel(const float *x, const float *scale, float *out, block_q8_1 *quant) {
     __shared__ float sums[8];
     int t = threadIdx.x;
-    if constexpr (!pack) {
+    if constexpr (pack)
+        x += blockIdx.y * hidden_width;
+    else {
         x += blockIdx.x * hidden_width;
         out += blockIdx.x * hidden_width;
     }
@@ -204,7 +223,7 @@ __global__ void norm_kernel(const float *x, const float *scale, float *out, bloc
         // As in Basalt's Gemma 4 input kernel, blocks share the read-only
         // row and compute its RMS independently. Each packs just its slice.
         const int i = blockIdx.x * 256 + t;
-        store_q8<false>(x[i] * inv * scale[i], quant, i, hidden_width);
+        store_q8<packets>(x[i] * inv * scale[i], quant, blockIdx.y * hidden_width + i, hidden_width);
     } else {
 #pragma unroll
         for (int j = 0; j < count; j++) out[t + 256 * j] = val[j] * inv * scale[t + 256 * j];
@@ -274,6 +293,9 @@ void Projection::norm_prepare(const float *x, const float *scale, float *norm, i
     if (n == 1) {
         norm_kernel<true>
             <<<hidden_width / 256, 256, 0, stream>>>(x, scale, nullptr, static_cast<block_q8_1 *>(quant));
+    } else if (n <= verify_max) {
+        norm_kernel<true, true>
+            <<<dim3(hidden_width / 256, n), 256, 0, stream>>>(x, scale, nullptr, static_cast<block_q8_1 *>(quant));
     } else {
         rms(x, scale, norm, n, hidden_width, stream);
         prepare(norm, hidden_width, n);
@@ -283,7 +305,7 @@ void Projection::prepare(const float *x, int width, int n) {
     if (n == 1)
         quant8<false><<<width / 256, 256, 0, stream>>>(x, (block_q8_1 *)quant, width);
     else if (n <= verify_max)
-        quant8<true><<<width * n / 256, 256, 0, stream>>>(x, (block_q8_1 *)quant, width);
+        quant8<true><<<dim3(width / 256, n), 256, 0, stream>>>(x, (block_q8_1 *)quant, width);
     else
         cast16<<<width * n / 256, 256, 0, stream>>>(x, (half *)quant);
 }

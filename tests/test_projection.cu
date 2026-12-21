@@ -137,7 +137,7 @@ void test_norm_prepare() {
             int bytes = n * width * 2;
             if (n <= verify_max) {
                 bytes = n * width / 32 * 36;
-                if (n > 1) bytes += n * (width + width / 4);
+                if (n > 1) bytes += n * (width + width / 2);
             }
             std::fill_n(expected.p, bytes, 0x5a);
             std::fill_n(actual.p, bytes, 0xa5);
@@ -145,7 +145,7 @@ void test_norm_prepare() {
             rms(x.p, scale.p, norm.p, n, width, p.stream);
             p.prepare(norm.p, width, n);
             p.quant = actual.p;
-            p.norm_prepare(x.p, scale.p, n == 1 ? nullptr : norm.p, n);
+            p.norm_prepare(x.p, scale.p, n <= verify_max ? nullptr : norm.p, n);
             check(cudaDeviceSynchronize());
             if (!std::equal(expected.p, expected.p + bytes, actual.p))
                 throw std::runtime_error("Fused RMS normalization changed packed bytes");

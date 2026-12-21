@@ -1,0 +1,1 @@
+Create a JSON array of 10 weather stations in different Australian cities. Each object must have the keys "city", "state", "latitude", "longitude", and "elevation_m". Use full state names and numeric coordinates and elevations. Return only valid JSON, without Markdown fences or commentary.
