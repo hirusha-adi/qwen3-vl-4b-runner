@@ -5,9 +5,61 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
+#include <mutex>
+#include <random>
 #include <stdexcept>
+#include <thread>
 
 namespace qvl {
+// Prepare one block ahead while the GPU computes the next target logits.
+// Only the consumer advances the logical stream, once per finite logit on
+// a reached row. Unused draws carry over, including across non-finite rows.
+struct Sampler::Noise {
+    std::vector<double> current, next;
+    size_t index;
+    std::mutex mutex;
+    std::condition_variable_any changed;
+    bool ready = false;
+    // Destroy first so the stop-aware wait wakes and joins before the
+    // buffers or their synchronization primitives go away.
+    std::jthread producer;
+
+    Noise(uint64_t seed, size_t count)
+        : current(count), next(count), index(count), producer([this, seed](std::stop_token stop) {
+              std::mt19937_64 random(seed);
+              std::unique_lock lock(mutex);
+              while (changed.wait(lock, stop, [this] { return !ready; })) {
+                  lock.unlock();
+                  for (size_t i = 0; i < next.size(); ++i) {
+                      if ((i & 1023) == 0 && stop.stop_requested()) return;
+                      // Midpoints avoid both endpoints of log(-log(u)).
+                      const double u = (double(random() >> 12) + 0.5) * 0x1p-52;
+                      next[i] = std::log(-std::log(u));
+                  }
+                  lock.lock();
+                  ready = true;
+                  changed.notify_one();
+              }
+          }) {}
+
+    double take() {
+        if (index == current.size()) {
+            std::unique_lock lock(mutex);
+            changed.wait(lock, [this] { return ready; });
+            current.swap(next);
+            index = 0;
+            ready = false;
+            changed.notify_one();
+        }
+        return current[index++];
+    }
+};
+
+Sampler::Sampler(double temperature, uint64_t seed, Schema *schema)
+    : temperature(temperature), seed(seed), schema(schema) {}
+Sampler::~Sampler() = default;
+
 bool Sampler::complete() const { return schema && schema->complete(); }
 
 int Sampler::choose(const Engine &engine, const Tokenizer &tok, int greedy, int row) {
@@ -19,17 +71,13 @@ int Sampler::choose(const Engine &engine, const Tokenizer &tok, int greedy, int 
     int id = greedy;
     if (temperature > 0 || (schema && !allowed(greedy))) {
         engine.read_logits(row, logits);
+        if (temperature > 0 && !noise) noise = std::make_unique<Noise>(seed, logits.size());
         ranked.clear();
         ranked.reserve(logits.size());
         for (int i = 0; i < int(logits.size()); ++i) {
             double score = logits[i];
             if (!std::isfinite(score)) continue;
-            if (temperature > 0) {
-                // Gumbel-max samples exactly the softmax over the allowed
-                // vocabulary. Midpoints avoid either endpoint of log(-log(u)).
-                const double u = (double(random() >> 12) + 0.5) * 0x1p-52;
-                score -= temperature * std::log(-std::log(u));
-            }
+            if (noise) score -= temperature * noise->take();
             ranked.emplace_back(score, -i); // prefer smaller IDs on exact ties
         }
         // Check the most likely token first. Only build a heap when the
