@@ -35,6 +35,10 @@ void attention_packed(const float *q, const float *k, const float *v, const floa
 // holds device-accessible cache pointers and is consumed synchronously.
 void copy_kv(void *const *caches, int capacity, int dst, int src, cudaStream_t stream);
 
+// Write n new FP16 rows from a staging cache to mapped memory. Both
+// caches have the same capacity. The device position may change on replay.
+void write_kv_rows(void *dst, const void *src, int capacity, const int *pos, int n, cudaStream_t stream);
+
 // EAGLE-3 uses unnormalized Q/K, text RoPE for all pairs and its own FP16
 // cache. The same null q/out convention supports a cache-only prefix.
 void eagle_attention(const float *q, const float *k, const float *v, void *cache, int capacity, const int *pos,

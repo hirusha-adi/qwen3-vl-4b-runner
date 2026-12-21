@@ -327,6 +327,54 @@ bool copy_kv_parity() {
     return true;
 }
 
+bool write_kv_rows_parity() {
+    constexpr int cap = 13, n = 3, guard = 128;
+    const size_t bytes = qvl::kv_bytes(cap, 16), row = D * sizeof(half);
+    std::vector<unsigned char> source(bytes), expected(bytes + 2 * guard);
+    std::mt19937 rng(735);
+    for (auto &byte : source) byte = static_cast<unsigned char>(rng());
+    unsigned char *src, *host, *dst;
+    int *pos;
+    check(cudaMalloc(&src, bytes));
+    check(cudaMalloc(&pos, sizeof(int)));
+    check(cudaHostAlloc(&host, expected.size(), cudaHostAllocMapped));
+    check(cudaHostGetDevicePointer(&dst, host, 0));
+    cudaStream_t stream;
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    qvl::write_kv_rows(dst + guard, src, cap, pos, n, stream);
+    check(cudaStreamEndCapture(stream, &graph));
+    check(cudaGraphInstantiate(&exec, graph, 0));
+    check(cudaGraphDestroy(graph));
+    check(cudaMemcpyAsync(src, source.data(), bytes, cudaMemcpyHostToDevice, stream));
+    bool ok = true;
+    for (int start : {2, cap - n}) {
+        // Replay at a different device position and compare all 16 planes,
+        // untouched rows and both guards after each launch.
+        std::memset(host, 0xa5, expected.size());
+        std::fill(expected.begin(), expected.end(), 0xa5);
+        for (int plane = 0; plane < 2 * K; ++plane) {
+            const size_t offset = (plane * cap + start) * row;
+            std::memcpy(expected.data() + guard + offset, source.data() + offset, n * row);
+        }
+        check(cudaMemcpyAsync(pos, &start, sizeof(int), cudaMemcpyHostToDevice, stream));
+        check(cudaGraphLaunch(exec, stream));
+        check(cudaStreamSynchronize(stream));
+        if (std::memcmp(host, expected.data(), expected.size())) {
+            std::fprintf(stderr, "KV writeback differs at position %d\n", start);
+            ok = false;
+        }
+    }
+    check(cudaGraphExecDestroy(exec));
+    check(cudaStreamDestroy(stream));
+    check(cudaFreeHost(host));
+    check(cudaFree(pos));
+    check(cudaFree(src));
+    return ok;
+}
+
 // A rectangular image spans two chunks. Text resumes at the longest
 // image dimension while the cache continues past every image token.
 bool image_context(const Inputs &x, int bits) {
@@ -453,6 +501,7 @@ int main() {
     for (int n = 3; n <= 8; ++n) ok &= sibling_parity(inputs, 121, n, -18);
     ok &= sibling_parity(inputs, 1023, 3, -18);
     ok &= copy_kv_parity();
+    ok &= write_kv_rows_parity();
     for (int bits : {16, 8, 4}) {
         ok &= test(inputs, bits);
         ok &= image_context(inputs, bits);

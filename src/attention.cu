@@ -449,12 +449,24 @@ __global__ void copy_kv_kernel(TargetCaches caches, int capacity, int dst, int s
     head[dst * 32 + threadIdx.x] = head[src * 32 + threadIdx.x];
 }
 
+__global__ void write_kv_rows_kernel(Lane *dst, const Lane *src, int capacity, const int *pos) {
+    // Each warp writes one 256-byte row. Read the offset at graph replay.
+    const int row = blockIdx.y * capacity + *pos + blockIdx.x;
+    const int index = row * 32 + threadIdx.x;
+    dst[index] = src[index];
+}
+
 } // namespace
 
 void copy_kv(void *const *caches, int capacity, int dst, int src, cudaStream_t stream) {
     TargetCaches table;
     for (int i = 0; i < TargetCaches::layers; ++i) table.base[i] = static_cast<Lane *>(caches[i]);
     copy_kv_kernel<<<dim3(TargetCaches::layers, 2 * KV / 4), dim3(32, 4), 0, stream>>>(table, capacity, dst, src);
+}
+
+void write_kv_rows(void *dst, const void *src, int capacity, const int *pos, int n, cudaStream_t stream) {
+    write_kv_rows_kernel<<<dim3(n, 2 * KV), 32, 0, stream>>>(static_cast<Lane *>(dst),
+                                                             static_cast<const Lane *>(src), capacity, pos);
 }
 
 size_t kv_bytes(int capacity, int bits) {
