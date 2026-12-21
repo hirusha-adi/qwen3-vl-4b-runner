@@ -184,7 +184,7 @@ struct Reader {
 
 struct Engine::Impl {
     Config cfg;
-    std::unique_ptr<Eagle> eagle;
+    std::unique_ptr<Eagle> eagle, parked;
     Resources res;
     cudaStream_t s = res.stream;
     int pos = 0, saved = -1, output_rows = 0;
@@ -487,6 +487,10 @@ struct Engine::Impl {
     // independent requests. Repartition the original allocation first, so
     // growing does not require a second copy of the model or its entire KV.
     void restore_cache() {
+        if (parked) {
+            parked->restore_arena();
+            eagle = std::move(parked);
+        }
         if (eagle) eagle->reset();
         if (extra_gpu) res.release(extra_gpu, false);
         if (extra_ram) res.release(extra_ram, true);
@@ -525,7 +529,28 @@ struct Engine::Impl {
         int extra = int(std::min<size_t>(blocks - existing, spare / bytes));
         while (extra && !(extra_gpu = static_cast<char *>(res.try_device(extra * bytes)))) --extra;
         gpu_caches = existing + extra;
-        auto slot = [&](int i) { return i < existing ? base_gpu + i * bytes : extra_gpu + (i - existing) * bytes; };
+        // For heavy spills a one-time copy of the predictor is cheaper than
+        // streaming hundreds of MiB of KV on every step. Keep history lookup
+        // and all target computations active. No new device allocation here.
+        char *borrowed = nullptr;
+        const int missing = blocks - gpu_caches;
+        if (cfg.fast && eagle && missing && (missing + 1) * bytes >= 192 * MiB && eagle->arena_bytes() >= bytes) {
+            check_host_memory(eagle->arena_bytes());
+            borrowed = static_cast<char *>(eagle->lend_arena());
+            const int slots = int(eagle->arena_bytes() / bytes) + int(!helper_host);
+            gpu_caches += std::min(missing, slots);
+            parked = std::move(eagle);
+            std::fprintf(stderr, "Using predictor storage for %d KV layers, history drafting active\n",
+                         std::min(missing, slots));
+        }
+        auto slot = [&](int i) {
+            if (i < existing) return base_gpu + i * bytes;
+            i -= existing;
+            if (i < extra) return extra_gpu + i * bytes;
+            i -= extra;
+            if (!helper_host && i == 0) return static_cast<char *>(helper_cache);
+            return borrowed + (i - int(!helper_host)) * bytes;
+        };
         cache_stage = nullptr;
         if (gpu_caches && gpu_caches < blocks) {
             cache_stage = slot(--gpu_caches);
@@ -766,6 +791,7 @@ struct Engine::Impl {
 Engine::Engine(const std::string &path, Config cfg) : impl(std::make_unique<Impl>(path, cfg)) {}
 Engine::~Engine() = default;
 void Engine::reset(int required) { impl->reset(required); }
+bool Engine::predictor_active() const { return bool(impl->eagle); }
 int Engine::position() const { return impl->pos; }
 std::vector<int> Engine::consume(std::span<const int> tokens, bool project, bool verify, bool sibling) {
     return impl->consume(tokens, project, verify, sibling);

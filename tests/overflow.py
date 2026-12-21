@@ -3,6 +3,7 @@
 import argparse
 import json
 from pathlib import Path
+import tempfile
 import time
 
 from stdio import ROOT, Worker, check, schema, verify
@@ -16,6 +17,26 @@ CODE = (ROOT / "tests/prompts/fibonacci.txt").read_text()
 
 def signature(reply):
     return reply["text"], reply["input_tokens"], reply["output_tokens"]
+
+
+def pressure_check(binary):
+    # Reserve enough rows to displace the predictor even on an idle GPU.
+    # Compare the long prompt against ordinary decoding, then use the
+    # restored predictor on the exact same short input as before the loan.
+    long_prompt = CODE.replace("\n7 ", "\n" + "7 " * 1152 + "7 ", 1)
+    with Worker("-c", "1024", "--reserve", "320", binary=binary) as plain:
+        reference = verify(plain.generate("ref", long_prompt, max_tokens=257), "length")
+        check(reference["input_tokens"] == 2816, reference)
+    with tempfile.NamedTemporaryFile() as log:
+        with Worker("--fast", "--kv-offload", binary=binary, stderr=log) as worker:
+            before = verify(worker.generate("before", CODE, max_tokens=129), "length")
+            for trial in range(2):
+                answer = verify(worker.generate(trial, long_prompt, max_tokens=257), "length")
+                check(signature(answer) == signature(reference), "Predictor loan changed output")
+            check("Using predictor storage" in Path(log.name).read_text(), "Expected predictor loan")
+            after = verify(worker.generate("after", CODE, max_tokens=129), "length")
+            check(signature(before) == signature(after), "Wrong answer after restoring the predictor")
+    print("PASS predictor storage reuse at 3072 rows and recovery", flush=True)
 
 
 def exercise(worker, build, skip_vision):
@@ -83,6 +104,8 @@ def run(build, fast, skip_vision):
         reply = verify(worker.generate("recovered", PROSE, max_tokens=24), "length")
         check(signature(reply) == expected["short"], "State leaked after cancellation")
     print("PASS FP16 KV offload parity, hard limits and recovery", flush=True)
+    if fast:
+        pressure_check(binary)
 
 
 if __name__ == "__main__":

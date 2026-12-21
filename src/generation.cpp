@@ -81,6 +81,7 @@ void generate(Engine &engine, const Tokenizer &tok, const Options &o, const Toke
     out.input_tokens = int(prefix.size() + image.positions.size() / 3 + prompt.size());
     check_cancel();
     engine.reset(out.input_tokens + o.count - 1);
+    const bool predictor = engine.predictor_active();
     Tokens history = prompt;
     Lookup lookup{history, {}};
     Phase prefill{out.prefill};
@@ -130,8 +131,8 @@ void generate(Engine &engine, const Tokenizer &tok, const Options &o, const Toke
         Tokens draft;
         const int limit = std::min(o.cfg.draft, o.count - emitted - 1);
         bool sibling = false;
-        if (!cooldown && (o.cfg.eagle.empty() || (o.cfg.fast && limit >= 4))) draft = lookup.propose(limit);
-        if (!o.cfg.eagle.empty() && limit && draft.size() < 4) {
+        if (!cooldown && (!predictor || (o.cfg.fast && limit >= 4))) draft = lookup.propose(limit);
+        if (predictor && limit && draft.size() < 4) {
             if (cooldown) --cooldown;
             draft = engine.propose(anchor, limit, sibling);
         }

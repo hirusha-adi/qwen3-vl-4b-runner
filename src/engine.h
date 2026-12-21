@@ -30,6 +30,7 @@ class Engine {
     Engine(const std::string &path, Config config);
     ~Engine();
     void reset(int required = 0);
+    bool predictor_active() const;
     // Process a chunk. A verify chunk returns the greedy next IDs for all
     // inputs. Ordinary prefill can skip the expensive vocabulary projection.
     std::vector<int> consume(std::span<const int> tokens, bool project, bool verify = false, bool sibling = false);

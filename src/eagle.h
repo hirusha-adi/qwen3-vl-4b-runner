@@ -1,5 +1,6 @@
 #pragma once
 #include <cuda_runtime_api.h>
+#include <cstddef>
 #include <memory>
 #include <string>
 
@@ -13,6 +14,11 @@ class Eagle {
   public:
     Eagle(const std::string &path, int context, int batch, cudaStream_t stream);
     ~Eagle();
+    // Lend the packed matrices between requests. The engine must stop
+    // using this region and restore it before running the helper again.
+    size_t arena_bytes() const;
+    void *lend_arena();
+    void restore_arena();
     // Begin a new request. The caller owns any extended FP16 cache and
     // keeps it alive until the stream finishes. Null restores the original.
     void reset(void *extended_cache = nullptr, int extended_capacity = 0);

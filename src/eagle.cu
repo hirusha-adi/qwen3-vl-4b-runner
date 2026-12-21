@@ -35,6 +35,9 @@ struct Q8 {
     int8_t *data;
     half *scale;
 };
+constexpr size_t q8_bytes(size_t count) { return count + count / 32 * sizeof(half); }
+// Feature projection, Q/K/V, attention output, gate/up/down and vocabulary.
+constexpr size_t packed_bytes = q8_bytes(size_t(H) * (3 * H + 2 * (Q + 2 * K) + Q + 3 * F + V));
 Q8 allocate_q8(Storage &mem, size_t count) { return {mem.allocate<int8_t>(count), mem.allocate<half>(count / 32)}; }
 template <typename T> __global__ void quantize(const T *x, Q8 dst, int offset = 0) {
     const int i = blockIdx.x * 256 + threadIdx.x;
@@ -140,6 +143,9 @@ struct Eagle::Impl {
     void *base_cache;
     int capacity;
     std::vector<int> tokens;
+    int8_t *arena;
+    std::unique_ptr<int8_t[]> snapshot;
+    bool lent = false;
     Q8 fc, q, k, v, o, gate, up, down, head;
     Q8 act;
     const float *in_norm, *hidden_norm, *post_norm, *final_norm;
@@ -156,8 +162,15 @@ struct Eagle::Impl {
         constexpr size_t chunk = 4 * 1024 * 1024;
         Storage scratch;
         auto *stage = scratch.allocate<BF>(chunk);
+        arena = mem.allocate<int8_t>(packed_bytes);
+        size_t used = 0;
         auto matrix = [&](const char *name, size_t count) {
-            auto packed_w = allocate_q8(mem, count);
+            // Each 256 values consume 256 data bytes and 16 scale bytes.
+            // Both arrays therefore retain int4 alignment without padding.
+            if (count % 256 || used % alignof(int4) || q8_bytes(count) > packed_bytes - used)
+                throw std::logic_error("Invalid EAGLE-3 matrix layout");
+            Q8 packed_w{arena + used, reinterpret_cast<half *>(arena + used + count)};
+            used += q8_bytes(count);
             const auto *src = model.get(name);
             for (size_t off = 0; off < count; off += chunk) {
                 const size_t n = std::min(chunk, count - off);
@@ -182,6 +195,7 @@ struct Eagle::Impl {
         down = matrix("midlayer.mlp.down_proj.weight", H * F);
         head = matrix("lm_head.weight", V * H);
         check(cudaStreamSynchronize(s));
+        if (used != packed_bytes) throw std::logic_error("Unexpected EAGLE-3 arena size");
         in_norm = norm("midlayer.input_layernorm.weight");
         hidden_norm = norm("midlayer.hidden_norm.weight");
         post_norm = norm("midlayer.post_attention_layernorm.weight");
@@ -290,6 +304,26 @@ struct Eagle::Impl {
 Eagle::Eagle(const std::string &path, int context, int batch, cudaStream_t stream)
     : impl(std::make_unique<Impl>(path, context, batch, stream)) {}
 Eagle::~Eagle() = default;
+size_t Eagle::arena_bytes() const { return packed_bytes; }
+void *Eagle::lend_arena() {
+    // The matrices never change. Commit the host snapshot only after the
+    // first transfer succeeds so a failed attempt can be retried safely.
+    std::unique_ptr<int8_t[]> copy;
+    if (!impl->snapshot) {
+        copy = std::make_unique_for_overwrite<int8_t[]>(packed_bytes);
+        check(cudaMemcpyAsync(copy.get(), impl->arena, packed_bytes, cudaMemcpyDeviceToHost, impl->s));
+    }
+    check(cudaStreamSynchronize(impl->s));
+    if (copy) impl->snapshot = std::move(copy);
+    impl->lent = true;
+    return impl->arena;
+}
+void Eagle::restore_arena() {
+    if (!impl->lent) return;
+    check(cudaMemcpyAsync(impl->arena, impl->snapshot.get(), packed_bytes, cudaMemcpyHostToDevice, impl->s));
+    check(cudaStreamSynchronize(impl->s));
+    impl->lent = false;
+}
 void Eagle::reset(void *extended_cache, int extended_capacity) {
     if (extended_cache && (extended_capacity < impl->base_capacity || extended_capacity > 262144))
         throw std::invalid_argument("Invalid extended EAGLE-3 cache capacity");
