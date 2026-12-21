@@ -5,6 +5,7 @@
 #include <math_constants.h>
 #include <algorithm>
 #include <type_traits>
+#include <stdexcept>
 
 namespace qvl {
 namespace {
@@ -95,7 +96,7 @@ __device__ __forceinline__ float warp_sum(float a) {
 }
 
 // One warp per Q or K head. Rotate queries and keys at the same coordinates.
-template <int Bits, bool Eagle>
+template <int Bits, bool Eagle, bool Sibling>
 __global__ void prepare(const float *q, const float *k, const float *v, const float *qn, const float *kn,
                         Cache<Bits> cache, const int *pos, half *query, int rope_offset, const int *image_pos) {
     int lane = threadIdx.x;
@@ -134,6 +135,7 @@ __global__ void prepare(const float *q, const float *k, const float *v, const fl
             // Interleaved sections [24, 20, 20, 0]. With the pinned ggml
             // layout, pairs 61 and 62 use the zero fourth coordinate.
             coord = image_pos ? image_pos[3 * t + pair % 3] : p + rope_offset;
+            if constexpr (Sibling) coord -= t + 1 == int(gridDim.y);
             if (pair == 61 || pair == 62) coord = 0;
         }
         float theta = powf(powf(Base, -1.0f / Pairs), float(pair));
@@ -172,13 +174,16 @@ __device__ __forceinline__ int active_parts(int end, int parts, bool prefill) {
 // decode. Only omit parts that can never be active within this context.
 int verification_parts(int capacity) { return std::min(D, (capacity + TokensPerPart - 1) / TokensPerPart); }
 
-template <int Bits>
+template <int Bits, bool Sibling>
 __global__ void decode(Cache<Bits> cache, const int *pos, const half *query, int parts, float *partial) {
     const int lane = threadIdx.x;
     const int part = blockIdx.x * blockDim.y + threadIdx.y;
     const int h = blockIdx.y;
     const int t = blockIdx.z;
-    const int end = *pos + t + 1;
+    // The final sibling sees the same prefix as the previous row.
+    // Substitute its own physical KV slot at the last logical index.
+    const bool alternate = Sibling && t + 1 == int(gridDim.z);
+    const int end = *pos + t + 1 - int(alternate);
     const int live = active_parts(end, parts, false);
     if (part >= live) return;
     const int first = t * Q + h * Group;
@@ -191,8 +196,9 @@ __global__ void decode(Cache<Bits> cache, const int *pos, const half *query, int
         for (int j = 0; j < Width; ++j) q[i][j] = __half2float(a.x[j]);
     }
     for (int p = part; p < end; p += live) {
-        const Lane k = cache.get(cache.row(h, p, 0), lane);
-        const Lane v = cache.get(cache.row(h, p, 1), lane);
+        const int slot = p + int(alternate && p + 1 == end);
+        const Lane k = cache.get(cache.row(h, slot, 0), lane);
+        const Lane v = cache.get(cache.row(h, slot, 1), lane);
 // Reuse both dequantized vectors across the four grouped queries.
 #pragma unroll
         for (int i = 0; i < Group; ++i) {
@@ -355,12 +361,12 @@ __global__ void prefill(Cache<Bits> cache, const int *pos, const half *query, in
     }
 }
 
-__global__ void finish(const int *pos, const float *partial, int n, int parts, float *out) {
+template <bool Sibling> __global__ void finish(const int *pos, const float *partial, int n, int parts, float *out) {
     constexpr int Warps = D / 32;
     __shared__ float coeff[D];
     __shared__ float tmp[Warps];
     int h = blockIdx.x, d = threadIdx.x, t = h / Q;
-    const int end = *pos + (n >= Tile ? min((t / Tile + 1) * Tile, n) : t + 1);
+    const int end = *pos + (n >= Tile ? min((t / Tile + 1) * Tile, n) : t + 1) - int(Sibling && t + 1 == n);
     int live = active_parts(end, parts, n >= Tile);
     const float *src = partial + h * parts * PartStride;
     float y;
@@ -391,30 +397,49 @@ __global__ void finish(const int *pos, const float *partial, int n, int parts, f
     out[h * D + d] = y;
 }
 
-template <int Bits, bool Eagle = false>
+template <int Bits, bool Eagle = false, bool Sibling = false>
 void run(const float *q, const float *k, const float *v, const float *qn, const float *kn, void *base, int capacity,
          const int *pos, float *work, float *out, int n, cudaStream_t stream, int rope_offset,
          const int *image_pos) {
     Cache<Bits> cache{static_cast<unsigned char *>(base), capacity};
     auto *query = reinterpret_cast<half *>(work);
     const int heads = q ? KV + Q : KV;
-    prepare<Bits, Eagle>
+    prepare<Bits, Eagle, Sibling>
         <<<dim3(heads, n), 32, 0, stream>>>(q, k, v, qn, kn, cache, pos, query, rope_offset, image_pos);
     if (!q) return;
     auto *partial = work + n * Q * D / 2;
     int parts;
     if (n < Tile) {
         parts = n > 1 && n <= VerifyMax ? verification_parts(capacity) : D / n;
-        decode<<<dim3((parts + 3) / 4, KV, n), dim3(32, 4), 0, stream>>>(cache, pos, query, parts, partial);
+        decode<Bits, Sibling>
+            <<<dim3((parts + 3) / 4, KV, n), dim3(32, 4), 0, stream>>>(cache, pos, query, parts, partial);
     } else {
         const int tiles = (n + Tile - 1) / Tile;
         parts = tiles >= 32 ? 1 : 32 / tiles;
         prefill<<<dim3(parts, KV, tiles), dim3(32, Group), 0, stream>>>(cache, pos, query, n, parts, partial);
     }
-    finish<<<Q * n, D, 0, stream>>>(pos, partial, n, parts, out);
+    finish<Sibling><<<Q * n, D, 0, stream>>>(pos, partial, n, parts, out);
+}
+
+struct TargetCaches {
+    static constexpr int layers = 36;
+    Lane *base[layers];
+};
+
+__global__ void copy_kv_kernel(TargetCaches caches, int capacity, int dst, int src) {
+    // Each warp transfers one complete 128-channel key or value.
+    const int plane = blockIdx.y * blockDim.y + threadIdx.y;
+    Lane *head = caches.base[blockIdx.x] + plane * capacity * 32;
+    head[dst * 32 + threadIdx.x] = head[src * 32 + threadIdx.x];
 }
 
 } // namespace
+
+void copy_kv(void *const *caches, int capacity, int dst, int src, cudaStream_t stream) {
+    TargetCaches table;
+    for (int i = 0; i < TargetCaches::layers; ++i) table.base[i] = static_cast<Lane *>(caches[i]);
+    copy_kv_kernel<<<dim3(TargetCaches::layers, 2 * KV / 4), dim3(32, 4), 0, stream>>>(table, capacity, dst, src);
+}
 
 size_t kv_bytes(int capacity, int bits) {
     return size_t(capacity) * KV * 2 * (D * bits / 8 + (bits == 16 ? 0 : (D / 32) * sizeof(half)));
@@ -429,9 +454,13 @@ size_t attn_work_floats(int capacity, int batch) {
 
 void attention(const float *q, const float *k, const float *v, const float *qn, const float *kn, void *cache,
                int capacity, int bits, const int *pos, float *work, float *out, int n, cudaStream_t stream,
-               int rope_offset, const int *image_pos) {
+               int rope_offset, const int *image_pos, bool sibling) {
     if (n == 0) return;
-    if (bits == 16)
+    if (sibling) {
+        if (n < 3 || n > VerifyMax || bits != 16 || image_pos)
+            throw std::invalid_argument("Invalid sibling verification chunk");
+        run<16, false, true>(q, k, v, qn, kn, cache, capacity, pos, work, out, n, stream, rope_offset, nullptr);
+    } else if (bits == 16)
         run<16>(q, k, v, qn, kn, cache, capacity, pos, work, out, n, stream, rope_offset, image_pos);
     else if (bits == 8)
         run<8>(q, k, v, qn, kn, cache, capacity, pos, work, out, n, stream, rope_offset, image_pos);

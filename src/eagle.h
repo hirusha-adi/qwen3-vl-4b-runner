@@ -16,6 +16,10 @@ class Eagle {
     void reset();
     void begin(int pos);
     void capture(int layer, const float *x, int n);
+    // Keep the alternate row when the verifier selects the runner-up.
+    void promote(int row);
+    int alternative() const;
+    float gap() const;
     int predict(int pos, int step, const float *embedding);
 };
 } // namespace qvl

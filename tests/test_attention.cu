@@ -204,6 +204,85 @@ bool verify_parity(const Inputs &x, int start) {
     return true;
 }
 
+// Both children must match a single-token decode from the same parent.
+// Their logical positions coincide but their physical KV slots must differ.
+bool sibling_parity(const Inputs &x, int start, int n, int offset) {
+    constexpr int guard = 128;
+    const int cap = start + n;
+    const size_t bytes = qvl::kv_bytes(cap, 16), row = D * sizeof(half);
+    const size_t scratch = qvl::attn_work_floats(cap, n);
+    Buffer<int> pos(cap);
+    std::iota(pos.p, pos.p + cap, 0);
+    Buffer<unsigned char> ref(bytes + 2 * guard), tree(bytes + 2 * guard);
+    Buffer<float> work(scratch + 2 * guard), out(n * Width + 2 * guard), expected(n * Width);
+    std::fill_n(work.p, scratch + 2 * guard, -77.f);
+    std::fill_n(out.p, n * Width + 2 * guard, -77.f);
+    check(cudaMemset(ref.p, 0xa5, bytes + 2 * guard));
+    for (int t = 0; t < start; t += N) {
+        qvl::attention(nullptr, x.k.p, x.v.p, nullptr, x.kn.p, ref.p + guard, cap, 16, pos.p + t, nullptr, nullptr,
+                       std::min(N, start - t), nullptr);
+    }
+    check(cudaMemcpyAsync(tree.p, ref.p, bytes + 2 * guard, cudaMemcpyDeviceToDevice));
+    auto single = [&](int i, int p) {
+        qvl::attention(x.q.p + i * Width, x.k.p + i * KVWidth, x.v.p + i * KVWidth, x.qn.p, x.kn.p, ref.p + guard,
+                       cap, 16, pos.p + p, work.p + guard, expected.p + i * Width, 1, nullptr, offset);
+    };
+    for (int i = 0; i < n - 1; ++i) single(i, start + i);
+    check(cudaGetLastError());
+    check(cudaDeviceSynchronize());
+    std::vector<unsigned char> cache(ref.p, ref.p + bytes + 2 * guard);
+    single(n - 1, cap - 2); // Overwrite the first child, reusing only the common prefix.
+    qvl::attention(x.q.p, x.k.p, x.v.p, x.qn.p, x.kn.p, tree.p + guard, cap, 16, pos.p + start, work.p + guard,
+                   out.p + guard, n, nullptr, offset, nullptr, true);
+    check(cudaGetLastError());
+    check(cudaDeviceSynchronize());
+    for (int plane = 0; plane < 2 * K; ++plane) {
+        const size_t dst = guard + (plane * cap + cap - 1) * row;
+        std::memcpy(cache.data() + dst, ref.p + dst - row, row);
+    }
+    for (int i = 0; i < guard; ++i) {
+        if (tree.p[i] != 0xa5 || tree.p[guard + bytes + i] != 0xa5 || out.p[i] != -77.f ||
+            out.p[guard + n * Width + i] != -77.f || work.p[i] != -77.f || work.p[guard + scratch + i] != -77.f) {
+            std::fprintf(stderr, "Sibling attention guard failure at %d, n=%d\n", start, n);
+            return false;
+        }
+    }
+    if (std::memcmp(cache.data(), tree.p, cache.size()) ||
+        std::memcmp(expected.p, out.p + guard, n * Width * sizeof(float))) {
+        std::fprintf(stderr, "Sibling KV or output differs from sequential decode at %d, n=%d\n", start, n);
+        return false;
+    }
+    return true;
+}
+
+bool copy_kv_parity() {
+    constexpr int layers = 36, cap = 11, dst = cap - 2, src = cap - 1, guard = 128;
+    const size_t stride = qvl::kv_bytes(cap, 16) + 2 * guard, row = D * sizeof(half);
+    Buffer<unsigned char> storage(layers * stride);
+    std::vector<unsigned char> expected(layers * stride);
+    std::mt19937 rng(314);
+    for (auto &byte : expected) byte = static_cast<unsigned char>(rng());
+    std::memcpy(storage.p, expected.data(), expected.size());
+    std::array<void *, layers> caches;
+    for (int i = 0; i < layers; ++i) {
+        const size_t start = i * stride + guard;
+        caches[i] = storage.p + start;
+        for (int plane = 0; plane < 2 * K; ++plane) {
+            auto *head = expected.data() + start + plane * cap * row;
+            std::memcpy(head + dst * row, head + src * row, row);
+        }
+    }
+    qvl::copy_kv(caches.data(), cap, dst, src, nullptr);
+    check(cudaGetLastError());
+    check(cudaDeviceSynchronize());
+    // Compare every channel, untouched row and guard region in every layer.
+    if (std::memcmp(storage.p, expected.data(), expected.size())) {
+        std::fprintf(stderr, "Sibling KV promotion changed unexpected bytes\n");
+        return false;
+    }
+    return true;
+}
+
 // A rectangular image spans two chunks. Text resumes at the longest
 // image dimension while the cache continues past every image token.
 bool image_context(const Inputs &x, int bits) {
@@ -324,6 +403,12 @@ int main() {
     Inputs inputs;
     bool ok = true;
     for (int start : {0, 7, 127, 255, 511, 1023, 4096}) ok &= verify_parity(inputs, start);
+    // End exactly on a split, straddle it, then exercise the 128-part cap.
+    ok &= sibling_parity(inputs, 6, 3, 0);
+    ok &= sibling_parity(inputs, 7, 3, 0);
+    ok &= sibling_parity(inputs, 121, 8, -18);
+    ok &= sibling_parity(inputs, 1023, 3, -18);
+    ok &= copy_kv_parity();
     for (int bits : {16, 8, 4}) {
         ok &= test(inputs, bits);
         ok &= image_context(inputs, bits);

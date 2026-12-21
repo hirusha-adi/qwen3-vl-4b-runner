@@ -35,12 +35,13 @@ void usage() {
   -f, --file PATH     read prompt from disk
   -n, --tokens N      max output tokens (default 128)
   --raw               complete text without the Qwen chat template
-  -c, --ctx N         context capacity (default 4096, auto-grow for long inputs)
+  -c, --ctx N         context capacity (auto-sized with --fast, otherwise at least 4096)
   --kv 16             FP16 key and value cache (always enabled)
   --batch N           prompt chunk size 1..512 (default adaptive)
   --reserve N         keep N MiB available for other apps (default 640)
   --vram-headroom N   alias for --reserve
   --draft N           maximum proposed tokens per step (0..7, default 0)
+  --fast              adaptive verified drafting with models/eagle3/model.safetensors
   --eagle PATH        EAGLE-3 predictor weights (default 2 proposals)
   --no-graph          submit decode kernels individually
   --bench N           repeat after warm-up, measure fixed length, suppress output
@@ -104,6 +105,8 @@ Options parse(int argc, char **argv) {
             o.fixed_batch = true;
         } else if (opt == "--reserve" || opt == "--vram-headroom")
             o.cfg.reserve = number(0, 8192);
+        else if (opt == "--fast")
+            o.cfg.fast = true;
         else if (opt == "--eagle")
             o.cfg.eagle = next();
         else if (opt == "--draft") {
@@ -117,6 +120,13 @@ Options parse(int argc, char **argv) {
             std::exit(0);
         } else
             throw std::runtime_error("Unknown option " + opt);
+    }
+    if (o.cfg.fast) {
+        if (!explicit_draft) {
+            if (o.fixed_batch && o.cfg.batch < 2) throw std::runtime_error("--fast requires --batch >= 2");
+            o.cfg.draft = std::min(7, o.cfg.batch - 1);
+        }
+        if (o.cfg.eagle.empty()) o.cfg.eagle = "models/eagle3/model.safetensors";
     }
     if (!o.cfg.eagle.empty() && !o.cfg.draft) {
         if (explicit_draft) throw std::runtime_error("--eagle requires at least one proposal");
@@ -210,6 +220,7 @@ void run(qvl::Engine &engine, const qvl::Tokenizer &tok, const Options &o, const
     const int prompt_size = engine.position();
     if (rep == 0 && !o.logits.empty()) engine.write_logits(o.logits);
     int emitted = 0, proposed = 0, accepted = 0, steps = 0, cooldown = 0;
+    int forks = 0, promoted = 0;
     auto emit = [&](int id) {
         if (!o.bench && tok.eog(id)) return false;
         if (!o.bench) std::cout << tok.piece(id) << std::flush;
@@ -222,10 +233,12 @@ void run(qvl::Engine &engine, const qvl::Tokenizer &tok, const Options &o, const
         int anchor = history.back();
         Tokens draft;
         const int limit = std::min(o.cfg.draft, o.count - emitted - 1);
-        if (!o.cfg.eagle.empty() && limit)
-            draft = engine.propose(anchor, limit);
-        else if (limit && !cooldown)
-            draft = lookup.propose(limit);
+        bool sibling = false;
+        if (!cooldown && (o.cfg.eagle.empty() || (o.cfg.fast && limit >= 4))) draft = lookup.propose(limit);
+        if (!o.cfg.eagle.empty() && limit && draft.size() < 4) {
+            if (cooldown) --cooldown;
+            draft = engine.propose(anchor, limit, sibling);
+        }
         ++steps;
         if (draft.empty()) {
             if (cooldown) --cooldown;
@@ -234,13 +247,23 @@ void run(qvl::Engine &engine, const qvl::Tokenizer &tok, const Options &o, const
         }
         Tokens input{anchor};
         input.insert(input.end(), draft.begin(), draft.end());
-        auto next = engine.consume(input, true, true);
+        auto next = engine.consume(input, true, true, sibling);
+        // The last two proposals in a fork compete for the same position.
+        // Only one can belong to the verified prefix.
+        const int depth = int(draft.size()) - int(sibling);
         int good = 0;
-        while (good < int(draft.size()) && next[good] == draft[good]) ++good;
+        while (good < depth && next[good] == draft[good]) ++good;
+        const bool alternate = sibling && good == depth - 1 && next[good] == draft.back();
+        if (sibling) ++forks;
+        if (alternate) {
+            ++promoted;
+            ++good;
+            next[good] = next.back();
+        }
         accepted += good;
         proposed += draft.size();
         if (good < int(draft.size())) {
-            engine.keep_verified(good + 1); // anchor and accepted proposals
+            engine.keep_verified(good + 1, alternate); // anchor and accepted proposals
             if (good == 0) cooldown = 2;
         }
         for (int j = 0; j <= good && more; j++) more = emit(next[j]);
@@ -250,9 +273,9 @@ void run(qvl::Engine &engine, const qvl::Tokenizer &tok, const Options &o, const
     int generated = std::max(0, emitted - 1);
     std::fprintf(stderr,
                  "run=%d prompt=%d prefill=%.1f tok/s ttft=%.2f ms generated=%d decode=%.2f tok/s steps=%d "
-                 "accepted=%d/%d\n",
+                 "accepted=%d/%d alternates=%d/%d\n",
                  rep + 1, prompt_size, prompt_size / pp, 1000 * pp, generated, tg > 0 ? generated / tg : 0.0, steps,
-                 accepted, proposed);
+                 accepted, proposed, promoted, forks);
 }
 } // namespace
 
@@ -278,7 +301,8 @@ int main(int argc, char **argv) try {
     }
     const size_t prompt_size = prefix.size() + image.positions.size() / 3 + prompt.size();
     const auto required = prompt_size + o.count - 1;
-    if (!o.explicit_context && required <= 262144) o.cfg.context = std::max(o.cfg.context, int(required));
+    if (!o.explicit_context && required <= 262144)
+        o.cfg.context = o.cfg.fast ? int(required) : std::max(o.cfg.context, int(required));
     if (required > size_t(o.cfg.context)) throw std::runtime_error("Prompt plus output exceeds the context");
     if (!o.fixed_batch) o.cfg.batch = prompt_size <= 64 ? 8 : std::min<int>(512, prompt_size);
     if (o.cfg.draft && o.cfg.batch < o.cfg.draft + 1)
@@ -290,8 +314,9 @@ int main(int argc, char **argv) try {
         if (std::fclose(f)) throw std::runtime_error("Token ID write failed");
     }
     qvl::Engine engine(o.model, o.cfg);
-    std::fprintf(stderr, "load=%.2f s context=%d kv=%d batch=%d graphs=%d draft=%d\n", elapsed(start),
-                 o.cfg.context, o.cfg.kv, o.cfg.batch, int(o.cfg.graphs), o.cfg.draft);
+    const char *mode = o.cfg.fast ? "adaptive" : !o.cfg.eagle.empty() ? "eagle" : o.cfg.draft ? "suffix" : "off";
+    std::fprintf(stderr, "load=%.2f s context=%d kv=%d batch=%d graphs=%d draft=%d predictor=%s\n", elapsed(start),
+                 o.cfg.context, o.cfg.kv, o.cfg.batch, int(o.cfg.graphs), o.cfg.draft, mode);
     if (o.bench) {
         engine.consume(std::span(prompt).first(1), true);
         if (o.cfg.batch > 8 && prompt.size() > 1)

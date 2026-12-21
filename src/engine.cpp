@@ -57,7 +57,7 @@ struct Resources {
     std::array<cudaEvent_t, blocks + 1> consumed{};
     std::array<cudaEvent_t, blocks> ready{};
     cublasHandle_t blas = nullptr;
-    std::array<cudaGraphExec_t, verify_max + 1> graphs{};
+    std::array<cudaGraphExec_t, 2 * (verify_max + 1)> graphs{};
     std::vector<void *> device, host;
     Resources() { check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking)); }
     ~Resources() {
@@ -175,6 +175,7 @@ struct Engine::Impl {
     Resources res;
     cudaStream_t s = res.stream;
     int pos = 0, saved = -1;
+    bool forked = false;
     int rope_offset = 0, graph_offset = 0;
     int *image_pos = nullptr;
     float *features = nullptr;
@@ -482,7 +483,7 @@ struct Engine::Impl {
         check(cudaMemcpy2DAsync(upload ? gpu : ram, pitch, upload ? ram : gpu, pitch, count * row, planes,
                                 upload ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost, s));
     }
-    void forward(int n, int outputs, bool image = false) {
+    void forward(int n, int outputs, bool image = false, bool sibling = false) {
         if (res.copies) check(cudaEventRecord(res.consumed[0], s));
         for (int i = 0; i < blocks; i++) {
             const auto &l = layers[i];
@@ -508,7 +509,7 @@ struct Engine::Impl {
             if (stage) transfer_cache(l.cache, 0, pos, true);
             attention(cache_only ? nullptr : a, b, c, l.qn, l.kn, stage ? cache_stage : l.cache, cfg.context,
                       cfg.kv, dev_pos, work, cache_only ? nullptr : mix, n, s, rope_offset,
-                      image ? image_pos : nullptr);
+                      image ? image_pos : nullptr, sibling);
             if (stage) transfer_cache(l.cache, pos, n, false);
             if (cache_only) break;
             mat.prepare(mix, l.proj.width, n);
@@ -572,9 +573,9 @@ struct Engine::Impl {
         // larger spatial dimension of the patch grid.
         rope_offset += image.span - int(rows);
     }
-    std::vector<int> consume(std::span<const int> tokens, bool project, bool verify) {
+    std::vector<int> consume(std::span<const int> tokens, bool project, bool verify, bool sibling) {
         int n = int(tokens.size());
-        if (n < 1 || n > cfg.batch || pos + n > cfg.context ||
+        if ((sibling && (!verify || n < 3)) || n < 1 || n > cfg.batch || pos + n > cfg.context ||
             (verify && (!project || !cfg.draft || n > cfg.draft + 1)))
             throw std::runtime_error("Invalid batch size or context exceeded");
         if (pos >= next_check) {
@@ -588,6 +589,7 @@ struct Engine::Impl {
             to_float(row, emb_cpu + i * hidden, hidden);
         }
         saved = verify ? pos : -1;
+        forked = sibling;
         check(cudaMemcpyAsync(dev_pos, &pos, sizeof(pos), cudaMemcpyHostToDevice, s));
         check(cudaMemcpyAsync(x, emb_cpu, n * hidden * 4, cudaMemcpyHostToDevice, s));
         if (eagle) eagle->begin(pos);
@@ -598,10 +600,10 @@ struct Engine::Impl {
                 res.clear_graphs();
                 graph_offset = rope_offset;
             }
-            auto &exec = res.graphs[n];
+            auto &exec = res.graphs[n + (sibling ? verify_max + 1 : 0)];
             if (!exec) {
                 check(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
-                forward(n, outputs);
+                forward(n, outputs, false, sibling);
                 cudaGraph_t graph;
                 check(cudaStreamEndCapture(s, &graph));
                 auto err = cudaGraphInstantiate(&exec, graph, 0);
@@ -610,7 +612,7 @@ struct Engine::Impl {
             }
             check(cudaGraphLaunch(exec, s));
         } else
-            forward(n, outputs);
+            forward(n, outputs, false, sibling);
         if (outputs) check(cudaMemcpyAsync(ids_cpu, dev_ids, outputs * 4, cudaMemcpyDeviceToHost, s));
         check(cudaStreamSynchronize(s));
         pos += n;
@@ -622,13 +624,15 @@ Engine::Engine(const std::string &path, Config cfg) : impl(std::make_unique<Impl
 Engine::~Engine() = default;
 void Engine::reset() { impl->reset(); }
 int Engine::position() const { return impl->pos; }
-std::vector<int> Engine::consume(std::span<const int> tokens, bool project, bool verify) {
-    return impl->consume(tokens, project, verify);
+std::vector<int> Engine::consume(std::span<const int> tokens, bool project, bool verify, bool sibling) {
+    return impl->consume(tokens, project, verify, sibling);
 }
 void Engine::consume_image(const Image &image) { impl->consume_image(image); }
-std::vector<int> Engine::propose(int anchor, int count) {
-    if (!impl->eagle || count < 0 || count > impl->cfg.draft || impl->pos + count >= impl->cfg.context ||
-        anchor < 0 || anchor >= vocab_size) throw std::logic_error("Invalid EAGLE-3 proposal");
+std::vector<int> Engine::propose(int anchor, int count, bool &sibling) {
+    sibling = false;
+    if (!impl->eagle || impl->pos <= 0 || count < 0 || count > impl->cfg.draft ||
+        impl->pos + count >= impl->cfg.context || anchor < 0 || anchor >= vocab_size)
+        throw std::logic_error("Invalid EAGLE-3 proposal");
     std::vector<int> tokens;
     const auto type = impl->emb_type;
     for (int i = 0; i < count; ++i) {
@@ -636,12 +640,30 @@ std::vector<int> Engine::propose(int anchor, int count) {
         ggml_get_type_traits(type)->to_float(row, impl->emb_cpu, hidden);
         anchor = impl->eagle->predict(impl->pos, i, impl->emb_cpu);
         tokens.push_back(anchor);
+        if (!impl->cfg.fast || i + 1 == count) continue;
+        const auto gap = impl->eagle->gap();
+        // A small top-two gap favors checking both candidates at the same
+        // position. Spend another predictor pass only on clearer choices.
+        if (i == 0 && gap < 2.f) {
+            tokens.push_back(impl->eagle->alternative());
+            sibling = true;
+            break;
+        }
+        if (i >= 2 || gap < (i == 0 ? 3.f : 4.f)) break;
     }
     return tokens;
 }
-void Engine::keep_verified(int count) {
+void Engine::keep_verified(int count, bool alternate) {
     if (impl->saved < 0 || count < 1 || count > impl->pos - impl->saved)
         throw std::logic_error("Invalid verified prefix");
+    if (alternate) {
+        if (!impl->eagle || !impl->forked || count < 2 || impl->saved + count + 1 != impl->pos)
+            throw std::logic_error("Invalid alternate row");
+        void *cache[blocks];
+        for (int i = 0; i < blocks; ++i) cache[i] = impl->layers[i].cache;
+        copy_kv(cache, impl->cfg.context, impl->pos - 2, impl->pos - 1, impl->s);
+        impl->eagle->promote(count - 1);
+    }
     // Causal attention already wrote the accepted rows. Rejected positions
     // cannot affect the prefix and will be overwritten on the next step.
     impl->pos = impl->saved + count;
