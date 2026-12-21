@@ -2,11 +2,26 @@
 
 The default model is [Unsloth Qwen3-VL-4B-Instruct Q4_K_M](https://huggingface.co/unsloth/Qwen3-VL-4B-Instruct-GGUF/tree/main). The `qvl` executable runs one text or image prompt at a time with greedy decoding on a shared GPU. It uses a custom C++20 and CUDA forward pass in [src/engine.cpp](src/engine.cpp). For [image prompts](#image-prompts), add the matching F16 projector. See [the architecture guide](docs/architecture.md) for the model dimensions, image processing and CUDA kernels.
 
+On a shared **RTX 5060 8 GB**, qvl decoded at **200.98 tokens/s** while extracting a newspaper headline into JSON. The model read all six words and their positions correctly in each run. Here are median decode rates from five complete responses per mode with the original Q4_K_M weights and `--kv 8`.
+
+| Workload | Without drafting | With `--draft 7` |
+|---|---:|---:|
+| Headline from an image | 136.62 | 200.98 |
+| Ten JSON records | 141.06 | 202.78 |
+| Exact Python rename | 142.08 | 404.74 |
+
+These rates exclude model loading, image encoding and prefill. Drafting helps when the output reuses token patterns. It can change answers, so it is off by default. On ordinary prose the runner reached 139.28 tokens/s without drafting and 142.24 with it. A drafted coding test with INT4 cache fell into a repetition loop. Use `--kv 8` for drafting.
+
+On a shared 512-token coding prompt, Ollama with partial GPU offload measured 23.49 tokens/s by its own counter. Fully GPU-resident llama.cpp measured 122.57 and qvl measured 138.26 with FP16 cache and no drafting in the same comparison. Upstream `llama-bench` measured 125.79 on synthetic input.
+
+See [benchmarks and reproduction](docs/performance.md), [optimization experiments](docs/experiments.md) and [individual trials](docs/measurements.csv).
+
 ## Run
 
 From the repository root, after building and downloading the model, run
 
 ```sh
+./build/bin/qvl -f tests/prompts/stations.txt --kv 8 --draft 7 -c 2048 -n 1024
 ./build/bin/qvl -p 'Explain why a sunset looks red.' -n 128
 ./build/bin/qvl -f my-long-prompt.txt -n 256
 printf 'The capital of France is' | ./build/bin/qvl --raw -n 8
@@ -45,13 +60,14 @@ hf download unsloth/Qwen3-VL-4B-Instruct-GGUF mmproj-F16.gguf \
 echo "1b9f4e92f0fbda14d7d7b58baed86039b8a980fe503d9d6a9393f25c0028f1fc  models/mmproj-F16.gguf" | sha256sum -c -
 ./build/bin/qvl --image photo.jpg -p 'Describe this picture.' -n 128
 python3 tests/vision.py
+python3 tests/workloads.py --task headline --repeats 5
 ```
 
 The default projector path is `models/mmproj-F16.gguf`. Override it with `--mmproj PATH`. The runner encodes the image with llama.cpp’s libmtmd and frees the projector before loading the decoder. The `image_encode` time includes projector setup. It is part of `load` and excluded from prefill and decode rates. Benchmark repetitions reuse the encoded image.
 
 ## Memory and performance
 
-Qwen3-VL-4B uses 36 full-attention layers. The vocabulary projection shares weights with the input embedding table. The runner keeps a copy in RAM to dequantize just the selected input rows, and places the output projection on the GPU when space permits.
+Qwen3-VL-4B-Instruct has 4.02 billion parameters in the language GGUF. Its 36 full-attention layers have 32 query heads and eight key/value heads. The image path adds three stages of DeepStack features from the F16 projector. The vocabulary projection shares weights with the input embedding table. The runner keeps a copy in RAM to dequantize just the selected input rows, and places the output projection on the GPU when space permits.
 
 - `--vram-headroom` targets 640 MiB of free VRAM by default. The runner can stream down-projection rows from RAM, offload output pages and split the vocabulary projection with eight CPU threads. `--gpu-head` keeps that computation on the GPU. Placement and rounding can affect near-tied predictions. The runner can exit if it cannot reclaim enough memory for the reserve.
 - The context starts at 4,096 tokens and grows to fit the prompt and output. `--ctx` sets a fixed capacity up to 262,144. The runner allocates the entire cache up front. Large contexts can push weights and cache layers into RAM. The table shows the combined cache size across all 36 layers, excluding weights and scratch space.
@@ -80,6 +96,8 @@ The decode path uses CUDA Graphs, K-quant matrix-vector kernels, fused gate/up/S
 ```sh
 python3 tests/integration.py
 python3 tests/long_context.py
+python3 tests/workloads.py --repeats 5
+./build/bin/qvl -f tests/prompts/fibonacci.txt -c 2048 -n 129 --kv 8 --draft 7 --bench 5
 ./build/bin/qvl -p 'Compute the Fibonacci sequence in C++ and print it.' -c 2048 --depth 512 -n 129 --bench 3
 ```
 
