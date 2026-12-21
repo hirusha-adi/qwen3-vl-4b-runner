@@ -500,16 +500,14 @@ struct Engine::Impl {
                                       res.copies));
                 check(cudaEventRecord(res.ready[i], res.copies));
             }
-            rms(x, l.pre, norm, n, hidden, s);
-            mat.prepare(norm, hidden, n);
+            mat.norm_prepare(x, l.pre, norm, n);
             mat.run(l.q, a, n);
             mat.run(l.k, b, n);
             mat.run(l.v, c, n);
             attention(a, b, c, l.qn, l.kn, l.cache, cfg.context, cfg.kv, dev_pos, work, mix, n, s);
             mat.prepare(mix, l.proj.width, n);
             mat.run(l.proj, x, n, true);
-            rms(x, l.post, norm, n, hidden, s);
-            mat.prepare(norm, hidden, n);
+            mat.norm_prepare(x, l.post, norm, n);
             mat.ffn(l.gate, l.up, a, b, n);
             mat.prepare(a, ff, n);
             mat.run(l.down, x, n, true, hidden);
@@ -522,9 +520,11 @@ struct Engine::Impl {
             }
         }
         if (outputs) {
-            rms(x + (n - outputs) * hidden, final_norm, norm, outputs, hidden, s);
-            if (!cpu_bytes) {
-                mat.prepare(norm, hidden, outputs);
+            const auto *last = x + (n - outputs) * hidden;
+            if (cpu_bytes)
+                rms(last, final_norm, norm, outputs, hidden, s);
+            else {
+                mat.norm_prepare(last, final_norm, norm, outputs);
                 project_head(outputs);
                 greedy(logits, dev_ids, outputs, vocab_size, s);
             }

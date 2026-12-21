@@ -10,9 +10,7 @@ namespace {
 constexpr int hidden_width = 2560;
 constexpr int vocabulary = 151936;
 
-template <bool packets> __global__ void quant8(const float *x, block_q8_1 *y, int k) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    const float val = x[i];
+template <bool packets> __device__ __forceinline__ void store_q8(float val, block_q8_1 *y, int i, int k) {
     const float max_abs = warp_reduce_max<32>(fabsf(val));
     const float scale = max_abs / 127.f;
     const int q = max_abs == 0.f ? 0 : int(roundf(val / scale));
@@ -26,6 +24,10 @@ template <bool packets> __global__ void quant8(const float *x, block_q8_1 *y, in
     }
     y[i / 32].qs[i % 32] = q;
     if (i % 32 == 0) y[i / 32].ds = make_half2(scale, scale * sum);
+}
+template <bool packets> __global__ void quant8(const float *x, block_q8_1 *y, int k) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    store_q8<packets>(x[i], y, i, k);
 }
 __global__ void cast16(const float *x, half *y) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -174,11 +176,14 @@ __global__ void activation(float *gate, const float *up) {
     float g = gate[i];
     gate[i] = g / (1.f + __expf(-g)) * up[i];
 }
-__global__ void norm_kernel(const float *x, const float *scale, float *out) {
+template <bool pack>
+__global__ void norm_kernel(const float *x, const float *scale, float *out, block_q8_1 *quant) {
     __shared__ float sums[8];
     int t = threadIdx.x;
-    x += blockIdx.x * hidden_width;
-    out += blockIdx.x * hidden_width;
+    if constexpr (!pack) {
+        x += blockIdx.x * hidden_width;
+        out += blockIdx.x * hidden_width;
+    }
     constexpr int count = hidden_width / 256;
     float val[count];
     float sum = 0;
@@ -191,8 +196,15 @@ __global__ void norm_kernel(const float *x, const float *scale, float *out) {
     if (t % 32 == 0) sums[t / 32] = sum;
     __syncthreads();
     float inv = rsqrtf(warp_reduce_sum<32>(t % 32 < 8 ? sums[t % 32] : 0.f) / hidden_width + 1.e-6f);
+    if constexpr (pack) {
+        // As in Basalt's Gemma 4 input kernel, blocks share the read-only
+        // row and compute its RMS independently. Each packs just its slice.
+        const int i = blockIdx.x * 256 + t;
+        store_q8<false>(x[i] * inv * scale[i], quant, i, hidden_width);
+    } else {
 #pragma unroll
-    for (int j = 0; j < count; j++) out[t + 256 * j] = val[j] * inv * scale[t + 256 * j];
+        for (int j = 0; j < count; j++) out[t + 256 * j] = val[j] * inv * scale[t + 256 * j];
+    }
 }
 __device__ void reduce_best(float &v, int &id) {
     for (int d = 16; d; d >>= 1) {
@@ -249,7 +261,16 @@ void greedy(const float *logits, int *out, int n, int vocab_size, cudaStream_t s
 }
 void rms(const float *x, const float *scale, float *out, int n, int width, cudaStream_t stream) {
     if (width != hidden_width) throw std::logic_error("Unexpected RMS norm width");
-    norm_kernel<<<n, 256, 0, stream>>>(x, scale, out);
+    norm_kernel<false><<<n, 256, 0, stream>>>(x, scale, out, nullptr);
+}
+void Projection::norm_prepare(const float *x, const float *scale, float *norm, int n) {
+    if (n == 1) {
+        norm_kernel<true>
+            <<<hidden_width / 256, 256, 0, stream>>>(x, scale, nullptr, static_cast<block_q8_1 *>(quant));
+    } else {
+        rms(x, scale, norm, n, hidden_width, stream);
+        prepare(norm, hidden_width, n);
+    }
 }
 void Projection::prepare(const float *x, int width, int n) {
     if (n == 1)

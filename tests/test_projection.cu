@@ -120,6 +120,39 @@ void test_norm(int width) {
     }
 }
 
+void test_norm_prepare() {
+    constexpr int width = 2560, batch = verify_max + 1;
+    Buffer<float> x(batch * width), scale(width), norm(batch * width);
+    Buffer<unsigned char> expected(3 * batch * width), actual(3 * batch * width);
+    Projection p{};
+    std::mt19937 rng(35);
+    std::normal_distribution<float> dist;
+    for (int iter = 0; iter < 16; ++iter) {
+        for (int i = 0; i < width; ++i) scale.p[i] = dist(rng);
+        for (int i = 0; i < batch * width; ++i) x.p[i] = iter ? dist(rng) : 0.f;
+        std::fill_n(x.p, 32, 0.f);
+        for (int n : {1, 3, verify_max, batch}) {
+            // Each Q8_1 block has two half values and 32 signed bytes.
+            // Short batches also store Q4_K packets. Longer ones use FP16.
+            int bytes = n * width * 2;
+            if (n <= verify_max) {
+                bytes = n * width / 32 * 36;
+                if (n > 1) bytes += n * (width + width / 4);
+            }
+            std::fill_n(expected.p, bytes, 0x5a);
+            std::fill_n(actual.p, bytes, 0xa5);
+            p.quant = expected.p;
+            rms(x.p, scale.p, norm.p, n, width, p.stream);
+            p.prepare(norm.p, width, n);
+            p.quant = actual.p;
+            p.norm_prepare(x.p, scale.p, n == 1 ? nullptr : norm.p, n);
+            check(cudaDeviceSynchronize());
+            if (!std::equal(expected.p, expected.p + bytes, actual.p))
+                throw std::runtime_error("Fused RMS normalization changed packed bytes");
+        }
+    }
+}
+
 void test_greedy(int vocab) {
     constexpr int n = 2;
     Buffer<float> logits(n * vocab);
@@ -140,5 +173,6 @@ int main() {
     test(2560, GGML_TYPE_Q6_K);
     test(9728, GGML_TYPE_Q6_K);
     test_norm(2560);
+    test_norm_prepare();
     test_greedy(151936);
 }
