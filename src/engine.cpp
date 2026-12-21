@@ -507,12 +507,17 @@ struct Engine::Impl {
             // authoritative cache directly. Only uncaptured prefill stages KV.
             const bool stage = cache_stage && i >= gpu_caches && n > verify_max && !cache_only;
             if (stage) transfer_cache(l.cache, 0, pos, true);
-            attention(cache_only ? nullptr : a, b, c, l.qn, l.kn, stage ? cache_stage : l.cache, cfg.context,
-                      cfg.kv, dev_pos, work, cache_only ? nullptr : mix, n, s, rope_offset,
-                      image ? image_pos : nullptr, sibling);
-            if (stage) transfer_cache(l.cache, pos, n, false);
-            if (cache_only) break;
-            mat.prepare(mix, l.proj.width, n);
+            if (!cache_only && n <= verify_max && cfg.kv == 16) {
+                attention_packed(a, b, c, l.qn, l.kn, l.cache, cfg.context, dev_pos, work, mat.quant, n, s,
+                                 rope_offset, image ? image_pos : nullptr, sibling);
+            } else {
+                attention(cache_only ? nullptr : a, b, c, l.qn, l.kn, stage ? cache_stage : l.cache, cfg.context,
+                          cfg.kv, dev_pos, work, cache_only ? nullptr : mix, n, s, rope_offset,
+                          image ? image_pos : nullptr, sibling);
+                if (stage) transfer_cache(l.cache, pos, n, false);
+                if (cache_only) break;
+                mat.prepare(mix, l.proj.width, n);
+            }
             mat.run(l.proj, x, n, true);
             mat.norm_prepare(x, l.post, norm, n);
             mat.ffn(l.gate, l.up, a, b, n);

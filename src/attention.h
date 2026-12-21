@@ -25,6 +25,12 @@ void attention(const float *q, const float *k, const float *v, const float *qn, 
                int capacity, int bits, const int *pos, float *work, float *out, int n, cudaStream_t stream,
                int rope_offset = 0, const int *image_pos = nullptr, bool sibling = false);
 
+// FP16 target attention that writes Q8_1 projection inputs directly.
+// Requires a query and 1 to 8 rows, including sibling verification windows.
+void attention_packed(const float *q, const float *k, const float *v, const float *qn, const float *kn, void *cache,
+                      int capacity, const int *pos, float *work, void *packed, int n, cudaStream_t stream,
+                      int rope_offset, const int *image_pos, bool sibling = false);
+
 // Copy one FP16 cache row in all 36 target layers. The host array
 // holds device-accessible cache pointers and is consumed synchronously.
 void copy_kv(void *const *caches, int capacity, int dst, int src, cudaStream_t stream);

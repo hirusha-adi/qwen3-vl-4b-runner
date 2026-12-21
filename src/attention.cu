@@ -1,4 +1,5 @@
 #include "attention.h"
+#include "pack_q8.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -216,13 +217,10 @@ __global__ void decode(Cache<Bits> cache, const int *pos, const half *query, int
     }
 #pragma unroll
     for (int i = 0; i < Group; ++i) {
-        float *dst = partial + ((first + i) * parts + part) * PartStride;
-#pragma unroll
-        for (int j = 0; j < Width; ++j) dst[lane * Width + j] = acc[i][j];
-        if (lane == 0) {
-            dst[D] = m[i];
-            dst[D + 1] = sum[i];
-        }
+        // Compact FP32 numerator rows and contiguous (max, sum) pairs.
+        float *head = partial + (first + i) * parts * PartStride;
+        reinterpret_cast<float4 *>(head + part * D)[lane] = make_float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3]);
+        if (lane == 0) reinterpret_cast<float2 *>(head + parts * D)[part] = make_float2(m[i], sum[i]);
     }
 }
 
@@ -361,7 +359,8 @@ __global__ void prefill(Cache<Bits> cache, const int *pos, const half *query, in
     }
 }
 
-template <bool Sibling> __global__ void finish(const int *pos, const float *partial, int n, int parts, float *out) {
+template <bool Decode, bool Sibling>
+__global__ void finish(const int *pos, const float *partial, int n, int parts, float *out, block_q8_1 *packed) {
     constexpr int Warps = D / 32;
     __shared__ float coeff[D];
     __shared__ float tmp[Warps];
@@ -369,11 +368,15 @@ template <bool Sibling> __global__ void finish(const int *pos, const float *part
     const int end = *pos + (n >= Tile ? min((t / Tile + 1) * Tile, n) : t + 1) - int(Sibling && t + 1 == n);
     int live = active_parts(end, parts, n >= Tile);
     const float *src = partial + h * parts * PartStride;
+    constexpr int Pitch = Decode ? D : PartStride;
+    const float2 *stats = reinterpret_cast<const float2 *>(src + parts * D);
     float y;
     if (live == 1) {
-        y = src[d] / src[D + 1];
+        y = src[d] / (Decode ? stats[0].y : src[D + 1]);
     } else {
-        float m = d < live ? src[d * PartStride + D] : EmptyMax;
+        float2 ms = make_float2(EmptyMax, 0.f);
+        if (d < live) ms = Decode ? stats[d] : make_float2(src[d * PartStride + D], src[d * PartStride + D + 1]);
+        float m = ms.x;
         float mx = m;
 #pragma unroll
         for (int i = 16; i; i /= 2) mx = fmaxf(mx, __shfl_xor_sync(All, mx, i));
@@ -385,22 +388,32 @@ template <bool Sibling> __global__ void finish(const int *pos, const float *part
         __syncthreads();
         const float w = exp2f(m - mx);
         coeff[d] = w;
-        float z = d < live ? src[d * PartStride + D + 1] * w : 0;
+        float z = ms.y * w;
         z = warp_sum(z);
         if ((d & 31) == 0) tmp[d / 32] = z;
         __syncthreads();
         z = warp_sum(d % 32 < Warps ? tmp[d % Warps] : 0);
         float a = 0;
-        for (int i = 0; i < live; ++i) a += coeff[i] * src[i * PartStride + d];
+        int i = 0;
+        if constexpr (Decode) {
+            for (; i + 16 <= live; i += 16) {
+#pragma unroll
+                for (int j = 0; j < 16; ++j) a += coeff[i + j] * src[(i + j) * Pitch + d];
+            }
+        }
+        for (; i < live; ++i) a += coeff[i] * src[i * Pitch + d];
         y = a / z;
     }
-    out[h * D + d] = y;
+    if (packed)
+        store_q8(y, packed, h * D + d);
+    else
+        out[h * D + d] = y;
 }
 
 template <int Bits, bool Eagle = false, bool Sibling = false>
 void run(const float *q, const float *k, const float *v, const float *qn, const float *kn, void *base, int capacity,
-         const int *pos, float *work, float *out, int n, cudaStream_t stream, int rope_offset,
-         const int *image_pos) {
+         const int *pos, float *work, float *out, int n, cudaStream_t stream, int rope_offset, const int *image_pos,
+         block_q8_1 *packed = nullptr) {
     Cache<Bits> cache{static_cast<unsigned char *>(base), capacity};
     auto *query = reinterpret_cast<half *>(work);
     const int heads = q ? KV + Q : KV;
@@ -418,7 +431,10 @@ void run(const float *q, const float *k, const float *v, const float *qn, const 
         parts = tiles >= 32 ? 1 : 32 / tiles;
         prefill<<<dim3(parts, KV, tiles), dim3(32, Group), 0, stream>>>(cache, pos, query, n, parts, partial);
     }
-    finish<Sibling><<<Q * n, D, 0, stream>>>(pos, partial, n, parts, out);
+    if (n < Tile)
+        finish<true, Sibling><<<Q * n, D, 0, stream>>>(pos, partial, n, parts, out, packed);
+    else
+        finish<false, false><<<Q * n, D, 0, stream>>>(pos, partial, n, parts, out, packed);
 }
 
 struct TargetCaches {
@@ -466,6 +482,18 @@ void attention(const float *q, const float *k, const float *v, const float *qn, 
         run<8>(q, k, v, qn, kn, cache, capacity, pos, work, out, n, stream, rope_offset, image_pos);
     else
         run<4>(q, k, v, qn, kn, cache, capacity, pos, work, out, n, stream, rope_offset, image_pos);
+}
+
+void attention_packed(const float *q, const float *k, const float *v, const float *qn, const float *kn, void *cache,
+                      int capacity, const int *pos, float *work, void *packed, int n, cudaStream_t stream,
+                      int rope_offset, const int *image_pos, bool sibling) {
+    auto *dst = static_cast<block_q8_1 *>(packed);
+    if (sibling) {
+        if (n < 3 || n > VerifyMax || image_pos) throw std::invalid_argument("Invalid sibling verification chunk");
+        run<16, false, true>(q, k, v, qn, kn, cache, capacity, pos, work, nullptr, n, stream, rope_offset, nullptr,
+                             dst);
+    } else
+        run<16>(q, k, v, qn, kn, cache, capacity, pos, work, nullptr, n, stream, rope_offset, image_pos, dst);
 }
 
 void eagle_attention(const float *q, const float *k, const float *v, void *cache, int capacity, const int *pos,

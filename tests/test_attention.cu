@@ -1,4 +1,5 @@
 #include "../src/attention.h"
+#include "../src/projection.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -172,6 +173,36 @@ bool test(const Inputs &x, int bits) {
     return worst_ref < 0.002 && worst_pair < 0.001;
 }
 
+// Compare every Q8_1 code, scale and sum with the original per-row packer.
+bool packed_parity(const Inputs &x, const float *sequential, void *cache, int cap, const int *pos, float *work,
+                   int n, int offset, bool sibling) {
+    constexpr int row = Width / 32 * 36, guard = 128;
+    const int bytes = n * row;
+    Buffer<unsigned char> expected(bytes), packed(bytes + 2 * guard);
+    check(cudaMemset(expected.p, 0x5a, bytes));
+    check(cudaMemset(packed.p, 0xa5, bytes + 2 * guard));
+    qvl::Projection proj{};
+    for (int i = 0; i < n; ++i) {
+        proj.quant = expected.p + i * row;
+        proj.prepare(sequential + i * Width, Width, 1);
+    }
+    qvl::attention_packed(x.q.p, x.k.p, x.v.p, x.qn.p, x.kn.p, cache, cap, pos, work, packed.p + guard, n, nullptr,
+                          offset, nullptr, sibling);
+    check(cudaGetLastError());
+    check(cudaDeviceSynchronize());
+    for (int i = 0; i < guard; ++i) {
+        if (packed.p[i] != 0xa5 || packed.p[guard + bytes + i] != 0xa5) {
+            std::fprintf(stderr, "Packed attention guard failure at %d, n=%d, sibling=%d\n", *pos, n, sibling);
+            return false;
+        }
+    }
+    if (std::memcmp(expected.p, packed.p + guard, bytes)) {
+        std::fprintf(stderr, "Packed attention differs at %d, n=%d, sibling=%d\n", *pos, n, sibling);
+        return false;
+    }
+    return true;
+}
+
 // Match successive greedy steps bit for bit, including windows crossing
 // a softmax split and windows beyond the 128-part limit.
 bool verify_parity(const Inputs &x, int start) {
@@ -200,6 +231,10 @@ bool verify_parity(const Inputs &x, int start) {
             std::fprintf(stderr, "Verification differs from sequential decode at position %d, n=%d\n", start, n);
             return false;
         }
+    }
+    for (int n = 1; n <= window; ++n) {
+        if (!packed_parity(x, results.p, cache.p, cap, pos.p + start, work.p, n, start >= 18 ? -18 : 0, false))
+            return false;
     }
     return true;
 }
@@ -250,6 +285,15 @@ bool sibling_parity(const Inputs &x, int start, int n, int offset) {
     if (std::memcmp(cache.data(), tree.p, cache.size()) ||
         std::memcmp(expected.p, out.p + guard, n * Width * sizeof(float))) {
         std::fprintf(stderr, "Sibling KV or output differs from sequential decode at %d, n=%d\n", start, n);
+        return false;
+    }
+    // Poison the candidate rows so the packed path must write both children again.
+    for (int plane = 0; plane < 2 * K; ++plane)
+        check(cudaMemset(tree.p + guard + (plane * cap + start) * row, 0xff, n * row));
+    if (!packed_parity(x, expected.p, tree.p + guard, cap, pos.p + start, work.p + guard, n, offset, true))
+        return false;
+    if (std::memcmp(cache.data(), tree.p, cache.size())) {
+        std::fprintf(stderr, "Packed sibling KV differs at %d, n=%d\n", start, n);
         return false;
     }
     return true;
@@ -406,7 +450,7 @@ int main() {
     // End exactly on a split, straddle it, then exercise the 128-part cap.
     ok &= sibling_parity(inputs, 6, 3, 0);
     ok &= sibling_parity(inputs, 7, 3, 0);
-    ok &= sibling_parity(inputs, 121, 8, -18);
+    for (int n = 3; n <= 8; ++n) ok &= sibling_parity(inputs, 121, n, -18);
     ok &= sibling_parity(inputs, 1023, 3, -18);
     ok &= copy_kv_parity();
     for (int bits : {16, 8, 4}) {
