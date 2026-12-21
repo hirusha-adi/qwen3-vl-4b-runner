@@ -1,0 +1,34 @@
+#pragma once
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace qvl {
+struct Config {
+    int context = 4096;
+    int kv = 4;
+    int batch = 256;
+    int reserve = 640; // MiB for desktop and lazy runtime allocations
+    int draft = 0;
+    bool graphs = true;
+    bool cpu_head = true;
+};
+
+class Engine {
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+
+  public:
+    Engine(const std::string &path, Config config);
+    ~Engine();
+    void reset();
+    // Process a chunk. A verify chunk returns the greedy next IDs for all
+    // inputs. Ordinary prefill can skip the expensive vocabulary projection.
+    std::vector<int> consume(std::span<const int> tokens, bool project, bool verify = false);
+    void rollback();
+    void write_logits(const std::string &path);
+    int position() const;
+};
+} // namespace qvl

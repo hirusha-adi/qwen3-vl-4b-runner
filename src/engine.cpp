@@ -1,0 +1,596 @@
+#include "engine.h"
+#include "cpu_head.h"
+#include "projection.h"
+#include "attention.h"
+#include <ggml-cpp.h>
+#include <array>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <cstdio>
+
+namespace qvl {
+namespace {
+constexpr size_t MiB = 1 << 20;
+constexpr int attention_width = 4096, kv_width = 1024;
+constexpr int blocks = 36, hidden = 2560, ff = 9728, vocab_size = 151936, head_dim = 128;
+
+// Pinned pages cannot be swapped. Leave space for the host as well.
+void check_host_memory(size_t bytes) {
+#ifdef __linux__
+    std::ifstream info("/proc/meminfo");
+    std::string key, unit;
+    size_t kib;
+    while (info >> key >> kib >> unit) {
+        if (key == "MemAvailable:") {
+            if (kib * 1024 < bytes + 2048 * MiB)
+                throw std::runtime_error("Too little available system RAM for offload");
+            break;
+        }
+    }
+#endif
+}
+size_t available_vram() {
+    size_t free, total;
+    check(cudaMemGetInfo(&free, &total));
+    return free;
+}
+struct Page {
+    Matrix matrix;
+    bool host;
+    bool on_cpu = false;
+};
+
+struct Layer {
+    const float *pre, *post, *qn, *kn;
+    Matrix q, k, v, proj, gate, up, down;
+    Matrix streamed;
+    size_t copy_bytes;
+    void *cache;
+};
+
+// Keep all addresses stable for the lifetime of captured CUDA graphs.
+struct Resources {
+    cudaStream_t stream = nullptr;
+    cudaStream_t copies = nullptr;
+    std::array<cudaEvent_t, blocks + 1> consumed{};
+    std::array<cudaEvent_t, blocks> ready{};
+    cublasHandle_t blas = nullptr;
+    std::array<cudaGraphExec_t, verify_max + 1> graphs{};
+    std::vector<void *> device, host;
+    Resources() { check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking)); }
+    ~Resources() {
+        cudaStreamSynchronize(stream);
+        for (auto graph : graphs)
+            if (graph) cudaGraphExecDestroy(graph);
+        if (copies) {
+            cudaStreamSynchronize(copies);
+            cudaStreamDestroy(copies);
+            for (auto event : ready)
+                if (event) cudaEventDestroy(event);
+            for (auto event : consumed)
+                if (event) cudaEventDestroy(event);
+        }
+        if (blas) cublasDestroy(blas);
+        for (auto p : device) cudaFree(p);
+        for (auto p : host) cudaFreeHost(p);
+        cudaStreamDestroy(stream);
+    }
+    void clear_graphs() {
+        for (auto &g : graphs) {
+            if (g) check(cudaGraphExecDestroy(g));
+            g = nullptr;
+        }
+    }
+    void release(const void *p, bool cpu) {
+        auto &pool = cpu ? host : device;
+        auto it = std::find(pool.begin(), pool.end(), p);
+        if (it == pool.end()) throw std::logic_error("Missing allocation");
+        check(cpu ? cudaFreeHost(*it) : cudaFree(*it));
+        pool.erase(it);
+    }
+    void *try_device(size_t bytes) {
+        void *p = nullptr;
+        auto status = cudaMalloc(&p, bytes);
+        if (status == cudaErrorMemoryAllocation) {
+            cudaGetLastError();
+            return nullptr;
+        }
+        check(status);
+        device.push_back(p);
+        return p;
+    }
+    void *alloc(size_t bytes, bool cpu = false) {
+        void *p = nullptr;
+        if (cpu && bytes >= MiB) check_host_memory(bytes);
+        if (cpu)
+            check(cudaHostAlloc(&p, bytes, cudaHostAllocMapped));
+        else
+            check(cudaMalloc(&p, bytes));
+        (cpu ? host : device).push_back(p);
+        return p;
+    }
+};
+
+struct Reader {
+    std::ifstream file;
+    gguf_context_ptr ctx;
+    explicit Reader(const std::string &path)
+        : file(path, std::ios::binary), ctx(gguf_init_from_file(path.c_str(), {true, nullptr})) {
+        if (!file || !ctx) throw std::runtime_error("Cannot read GGUF: " + path);
+        const auto arch_id = gguf_find_key(ctx.get(), "general.architecture");
+        if (arch_id < 0 || gguf_get_kv_type(ctx.get(), arch_id) != GGUF_TYPE_STRING)
+            throw std::runtime_error("Missing model architecture");
+        const std::string arch = gguf_get_val_str(ctx.get(), arch_id);
+        if (arch != "qwen3vl") throw std::runtime_error("Expected a Qwen3-VL GGUF");
+        auto require = [&](const char *name, double value) {
+            const auto key = arch + "." + name;
+            auto i = gguf_find_key(ctx.get(), key.c_str());
+            double val = -1;
+            if (i >= 0 && gguf_get_kv_type(ctx.get(), i) == GGUF_TYPE_UINT32) val = gguf_get_val_u32(ctx.get(), i);
+            if (i >= 0 && gguf_get_kv_type(ctx.get(), i) == GGUF_TYPE_FLOAT32) val = gguf_get_val_f32(ctx.get(), i);
+            if (val != value) throw std::runtime_error(std::string("Unsupported model metadata: ") + key);
+        };
+        require("block_count", blocks);
+        require("embedding_length", hidden);
+        require("feed_forward_length", ff);
+        require("attention.head_count", attention_width / head_dim);
+        require("attention.head_count_kv", kv_width / head_dim);
+        require("attention.key_length", head_dim);
+        require("attention.value_length", head_dim);
+        require("rope.freq_base", 5000000);
+        require("attention.layer_norm_rms_epsilon", 1e-6f);
+        require("n_deepstack_layers", 3);
+        auto i = gguf_find_key(ctx.get(), "qvl.pack.level");
+        if (i >= 0) std::fprintf(stderr, "Using lossy repacked weights\n");
+    }
+    ggml_type select(const std::string &name, int rows, int width, bool matrix) {
+        auto i = gguf_find_tensor(ctx.get(), name.c_str());
+        if (i < 0) throw std::runtime_error("Missing tensor: " + name);
+        auto shape = gguf_get_tensor_ne(ctx.get(), i);
+        auto t = gguf_get_tensor_type(ctx.get(), i);
+        bool valid =
+            matrix ? (t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q6_K) : t == GGML_TYPE_F32;
+        if (shape[0] != width || shape[1] != rows || shape[2] != 1 || shape[3] != 1 || !valid)
+            throw std::runtime_error("Unsupported tensor type or shape: " + name);
+        file.seekg(gguf_get_data_offset(ctx.get()) + gguf_get_tensor_offset(ctx.get(), i));
+        return t;
+    }
+    void read(void *out, size_t bytes) {
+        if (!file.read(static_cast<char *>(out), bytes)) throw std::runtime_error("Truncated GGUF data");
+    }
+};
+} // namespace
+
+struct Engine::Impl {
+    Config cfg;
+    Resources res;
+    cudaStream_t s = res.stream;
+    int pos = 0, saved = -1;
+    Projection mat{};
+    std::array<Layer, blocks> layers{};
+    std::vector<char> embeddings;
+    ggml_type emb_type;
+    const float *final_norm;
+    std::vector<Page> head;
+    size_t reserve = 0;
+    int next_check = 0;
+    void *buffers[2]{};
+    float *x, *norm, *a, *b, *c, *mix, *work, *logits;
+    float *emb_cpu, *cpu_logits = nullptr;
+    size_t cpu_bytes = 0;
+    int *dev_pos, *dev_ids, *ids_cpu;
+    size_t spilled = 0, resident = 0;
+
+    Impl(const std::string &path, Config config) : cfg(config) {
+        if (cfg.batch < 1 || cfg.batch > 512 || cfg.context < 1 || cfg.context > 262144 || cfg.reserve < 0 ||
+            cfg.draft < 0 || cfg.draft >= verify_max || cfg.batch <= cfg.draft ||
+            (cfg.kv != 4 && cfg.kv != 8 && cfg.kv != 16))
+            throw std::invalid_argument("Invalid engine configuration");
+        // Leave additional room for lazy CUDA module and graph allocations.
+        reserve = (size_t(cfg.reserve) + 64) * MiB;
+        if (available_vram() < reserve + 128 * MiB)
+            throw std::runtime_error("Insufficient VRAM for CUDA state and desktop reserve");
+        Reader f(path);
+        emb_type = f.select("token_embd.weight", vocab_size, hidden, true);
+        check_host_memory(ggml_row_size(emb_type, hidden) * vocab_size + 64 * MiB);
+        const int batch = cfg.batch;
+        const int rows = cfg.draft ? cfg.draft + 1 : 1;
+        mat.stream = s;
+        if (batch > verify_max) {
+            check(cublasCreate(&res.blas));
+            check(cublasSetStream(res.blas, s));
+            mat.blas = res.blas;
+            mat.tile_bytes = 24 * MiB;
+            mat.tile = res.alloc(mat.tile_bytes);
+        }
+        mat.quant = res.alloc(std::max(batch * 2, verify_max * 3) * ff);
+        auto floats = [this](size_t n) { return (float *)res.alloc(n * 4); };
+        x = floats(batch * hidden);
+        norm = floats(batch * hidden);
+        mix = floats(batch * attention_width);
+        a = floats(batch * ff);
+        b = floats(batch * ff);
+        c = floats(batch * kv_width);
+        work = floats(attn_work_floats(cfg.context, batch));
+        logits = floats(vocab_size * rows);
+        dev_pos = (int *)res.alloc(4);
+        dev_ids = (int *)res.alloc(rows * 257 * 4);
+        ids_cpu = (int *)res.alloc(rows * 4, true);
+        emb_cpu = (float *)res.alloc(4 * batch * hidden, true);
+        size_t cache_size = kv_bytes(cfg.context, cfg.kv);
+        // Very large contexts can also spill complete attention layers.
+        int gpu_caches = blocks;
+        void *caches = nullptr;
+        for (; gpu_caches > 0; --gpu_caches) {
+            if (available_vram() < reserve + cache_size * gpu_caches + 64 * MiB) continue;
+            if ((caches = res.try_device(cache_size * gpu_caches))) break;
+        }
+        auto *host_caches =
+            gpu_caches < blocks ? (char *)res.alloc(cache_size * (blocks - gpu_caches), true) : nullptr;
+        embeddings.resize(ggml_row_size(emb_type, hidden) * vocab_size);
+        f.read(embeddings.data(), embeddings.size());
+
+        // The 4B model ties its output projection to the input embeddings.
+        const bool tied = gguf_find_tensor(f.ctx.get(), "output.weight") < 0;
+        const char *head_name = tied ? "token_embd.weight" : "output.weight";
+        const auto head_type = f.select(head_name, vocab_size, hidden, true);
+        const size_t head_size = vocab_size * ggml_row_size(head_type, hidden);
+        // Avoid per-tensor CUDA allocation granularity (hundreds of small tensors).
+        // Keep FP32 constants on the GPU even if the matrices have to spill.
+        size_t total_weights = tied ? head_size : 0, fixed = 0;
+        for (int i = 0; i < gguf_get_n_tensors(f.ctx.get()); ++i) {
+            if (std::strcmp(gguf_get_tensor_name(f.ctx.get(), i), "token_embd.weight") == 0) continue;
+            size_t size = gguf_get_tensor_size(f.ctx.get(), i);
+            total_weights += size;
+            if (gguf_get_tensor_type(f.ctx.get(), i) == GGML_TYPE_F32) fixed += size;
+        }
+        size_t limit = total_weights, arena_size = 0, deficit = 0, saving = 0;
+        char *arena = nullptr;
+        // The output projection is allocated separately so it can shrink
+        // while generation is live. Retry a smaller arena on fragmentation.
+        // A Q6_K row at width 9728 is 7980 bytes. Split on 32 rows to keep
+        // both halves 128-byte aligned, with a nonempty resident portion.
+        constexpr int split = 32;
+        const size_t alignment = split * ggml_row_size(GGML_TYPE_Q6_K, ff);
+        const size_t max_streamed = (blocks - 2) * (hidden - split) * ggml_row_size(GGML_TYPE_Q4_K, ff);
+        while (!arena) {
+            size_t free = available_vram();
+            limit = std::min(limit, free > reserve ? free - reserve : 0);
+            deficit = total_weights - limit;
+            const size_t base = total_weights - head_size;
+            // About 150 MiB can be hidden behind the compute on a PCIe 4x8
+            // bus. Beyond this, share the remaining work with the host.
+            saving = std::min({deficit, 720 * MiB, base, max_streamed});
+            if (cfg.cpu_head && deficit > 224 * MiB)
+                saving = std::min(saving, std::max(150 * MiB, deficit - std::min(deficit, head_size * 3 / 4)));
+            arena_size = std::min(limit, base - saving + (deficit ? 2 * alignment + 256 : 0));
+            if (!fixed || arena_size < fixed) throw std::runtime_error("No VRAM left for model constants");
+            arena = static_cast<char *>(res.try_device(arena_size));
+            if (!arena) limit = limit > 64 * MiB ? limit - 64 * MiB : 0;
+        }
+        size_t budget = arena_size - fixed;
+        // Spread the deficit over all down projections, reserving two tiles
+        // to prefetch the next layer while the GPU runs the current one.
+        const size_t tile = (saving + blocks - 3) / (blocks - 2);
+        if (tile && budget > 2 * (tile + alignment)) {
+            const size_t bytes = (tile + alignment + 127) / 128 * 128;
+            buffers[0] = arena;
+            buffers[1] = arena + bytes;
+            arena += 2 * bytes;
+            arena_size -= 2 * bytes;
+            budget -= 2 * bytes;
+            check(cudaStreamCreateWithFlags(&res.copies, cudaStreamNonBlocking));
+            for (auto &event : res.consumed) check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+            for (auto &event : res.ready) check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+        }
+        // For larger shortages fall back to mapped host weights, head first.
+        std::vector<char> staging(32 * MiB);
+        auto read_device = [&](void *dst, size_t size) {
+            for (size_t off = 0; off < size; off += staging.size()) {
+                size_t chunk = std::min(size - off, staging.size());
+                f.read(staging.data(), chunk);
+                check(cudaMemcpy((char *)dst + off, staging.data(), chunk, cudaMemcpyHostToDevice));
+            }
+        };
+        auto load = [&](size_t size, bool cpu, bool constant = false) -> void * {
+            if (size % 128 || (!cpu && size > arena_size - resident))
+                throw std::runtime_error("Unexpected weight alignment or size");
+            void *dst = cpu ? res.alloc(size, true) : arena + resident;
+            if (cpu) {
+                spilled += size;
+                f.read(dst, size);
+            } else {
+                if (!constant) budget -= size;
+                resident += size;
+                read_device(dst, size);
+            }
+            return dst;
+        };
+        std::string prefix;
+        auto fp = [&](const char *name, int width, int r = 1) {
+            f.select(prefix + name, r, width, false);
+            return (const float *)load(r * width * 4, false, true);
+        };
+        auto weight = [&](const char *name, int nr, int width = hidden) -> Matrix {
+            auto t = f.select(prefix + name, nr, width, true);
+            size_t bytes = ggml_row_size(t, width) * nr;
+            return {load(bytes, bytes > budget), t, nr, width};
+        };
+        final_norm = fp("output_norm.weight", hidden);
+        for (int i = 0; i < blocks; i++) {
+            Layer &l = layers[i];
+            prefix = "blk." + std::to_string(i) + ".";
+            l.pre = fp("attn_norm.weight", hidden);
+            l.post = fp("ffn_norm.weight", hidden);
+            l.cache =
+                i < gpu_caches ? (char *)caches + i * cache_size : host_caches + (i - gpu_caches) * cache_size;
+            l.q = weight("attn_q.weight", attention_width);
+            l.k = weight("attn_k.weight", kv_width);
+            l.v = weight("attn_v.weight", kv_width);
+            l.qn = fp("attn_q_norm.weight", head_dim);
+            l.kn = fp("attn_k_norm.weight", head_dim);
+            l.proj = weight("attn_output.weight", hidden, attention_width);
+            l.gate = weight("ffn_gate.weight", ff);
+            l.up = weight("ffn_up.weight", ff);
+            if (res.copies) {
+                auto t = f.select(prefix + "ffn_down.weight", hidden, ff, true);
+                size_t stride = ggml_row_size(t, ff);
+                int rows = int((tile + split * stride - 1) / (split * stride)) * split;
+                const size_t gpu_bytes = (hidden - rows) * stride;
+                l.down = {load(gpu_bytes, gpu_bytes > budget), t, hidden - rows, ff};
+                l.copy_bytes = rows * stride;
+                l.streamed = {load(l.copy_bytes, true), t, rows, ff};
+            } else
+                l.down = weight("ffn_down.weight", hidden, ff);
+        }
+        f.select(head_name, vocab_size, hidden, true);
+        // Re-read free VRAM after the disk reads. Other applications can
+        // open or release allocations while we are loading the model.
+        const size_t stride = ggml_row_size(head_type, hidden);
+        for (int row = 0; row < vocab_size;) {
+            const int rows = std::min(16384, vocab_size - row);
+            const size_t bytes = stride * rows;
+            void *dst = available_vram() >= reserve + bytes ? res.try_device(bytes) : nullptr;
+            const bool host = !dst;
+            if (host) {
+                dst = res.alloc(bytes, true);
+                f.read(dst, bytes);
+                spilled += bytes;
+            } else {
+                read_device(dst, bytes);
+                resident += bytes;
+            }
+            head.push_back({{dst, head_type, rows, hidden}, host});
+            row += rows;
+        }
+        check(cudaDeviceSynchronize());
+        rebalance();
+        assign_head();
+        std::fprintf(stderr,
+                     "Qwen3-VL-4B weights GPU %.1f MiB, mapped %.1f MiB, CPU embeddings %.1f MiB, KV %.1f MiB "
+                     "(%d/%d on GPU), "
+                     "free %.1f MiB, reserve %d MiB\n",
+                     double(resident) / MiB, double(spilled) / MiB, double(embeddings.size()) / MiB,
+                     double(blocks * cache_size) / MiB, gpu_caches, blocks, double(available_vram()) / MiB,
+                     cfg.reserve);
+        if (spilled) {
+            size_t streamed = 0;
+            for (auto &layer : layers) streamed += layer.copy_bytes;
+            std::fprintf(stderr, "Offload: prefetch %.1f MiB, CPU %.1f MiB, other transfers %.1f MiB per step.\n",
+                         double(streamed) / MiB, double(cpu_bytes) / MiB,
+                         double(spilled - streamed - cpu_bytes) / MiB);
+        }
+        reset();
+    }
+    void assign_head() {
+        cpu_bytes = 0;
+        for (auto &page : head) page.on_cpu = false;
+        if (!cfg.cpu_head) return;
+        size_t mapped = 0;
+        for (auto &page : head)
+            if (page.host) mapped += page.matrix.rows * ggml_row_size(page.matrix.type, page.matrix.width);
+        if (mapped < 64 * MiB) return;
+        if (!cpu_logits) cpu_logits = (float *)res.alloc((cfg.draft + 1) * vocab_size * sizeof(float), true);
+        for (auto it = head.rbegin(); it != head.rend(); ++it) {
+            if (!it->host) continue;
+            const size_t bytes = it->matrix.rows * ggml_row_size(it->matrix.type, it->matrix.width);
+            it->on_cpu = (cpu_bytes + bytes / 2 <= mapped * 3 / 5);
+            if (it->on_cpu) cpu_bytes += bytes;
+        }
+    }
+    // Move output pages only at a synchronized token boundary. Leave a
+    // gap between the eviction and restoration thresholds to avoid thrashing.
+    void rebalance() {
+        const size_t free = available_vram();
+        const size_t floor = cfg.reserve * MiB;
+        const bool evict = free < floor;
+        const size_t restore_threshold = reserve + 128 * MiB;
+        if (!evict && (!spilled || free < restore_threshold)) return;
+        bool changed = false;
+        for (auto &page : head) {
+            if (page.host == evict) continue;
+            auto &m = page.matrix;
+            const size_t bytes = m.rows * ggml_row_size(m.type, m.width);
+            if (evict && available_vram() >= reserve) break;
+            if (!evict && available_vram() < restore_threshold + bytes) continue;
+            void *dst = evict ? res.alloc(bytes, true) : res.try_device(bytes);
+            if (!dst) continue;
+            if (!changed) res.clear_graphs();
+            check(cudaMemcpy(dst, m.data, bytes, evict ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice));
+            res.release(m.data, page.host);
+            m.data = dst;
+            page.host = evict;
+            if (evict) {
+                resident -= bytes;
+                spilled += bytes;
+            } else {
+                resident += bytes;
+                spilled -= bytes;
+            }
+            changed = true;
+        }
+        if (changed) {
+            assign_head();
+            std::fprintf(stderr, "Updated placement: %.1f MiB of weights offloaded, %.1f MiB free.\n",
+                         double(spilled) / MiB, double(available_vram()) / MiB);
+        }
+        if (evict && available_vram() < floor)
+            throw std::runtime_error("Desktop needs more VRAM than can be reclaimed from the output layer");
+    }
+    void project_head(int outputs) {
+        int offset = 0;
+        for (const auto &page : head) {
+            const Matrix &m = page.matrix;
+            if (page.on_cpu) {
+                offset += m.rows;
+                continue;
+            }
+            if (!page.host) {
+                mat.run(m, logits + offset, outputs, false, vocab_size);
+            } else {
+                // Attention scratch is idle now. Stage contiguous transfers
+                // here to avoid repeated, uncoalesced PCIe reads in GEMV.
+                const size_t stride = ggml_row_size(m.type, m.width);
+                for (int i = 0; i < m.rows; i += 1024) {
+                    int rows = std::min(1024, m.rows - i);
+                    check(cudaMemcpyAsync(work, (const char *)m.data + i * stride, rows * stride,
+                                          cudaMemcpyHostToDevice, s));
+                    mat.run({work, m.type, rows, m.width}, logits + offset + i, outputs, false, vocab_size);
+                }
+            }
+            offset += m.rows;
+        }
+    }
+    void split_head(int outputs) {
+        // Only the final normalized vector crosses to the host. Compute the
+        // resident and staged GPU rows concurrently with native CPU K-quants.
+        check(cudaMemcpyAsync(emb_cpu, norm, outputs * hidden * 4, cudaMemcpyDeviceToHost, s));
+        check(cudaStreamSynchronize(s));
+        mat.prepare(norm, hidden, outputs);
+        project_head(outputs);
+        int offset = 0;
+        for (const auto &page : head) {
+            const Matrix &m = page.matrix;
+            if (page.on_cpu) {
+                cpu_head(m.data, m.type, m.rows, m.width, emb_cpu, outputs, cpu_logits + offset, vocab_size);
+                check(cudaMemcpy2DAsync(logits + offset, 4 * vocab_size, cpu_logits + offset, 4 * vocab_size,
+                                        4 * m.rows, outputs, cudaMemcpyHostToDevice, s));
+            }
+            offset += m.rows;
+        }
+        greedy(logits, dev_ids, outputs, vocab_size, s);
+        check(cudaGetLastError());
+    }
+    void reset() {
+        next_check = 0;
+        pos = 0;
+        saved = -1;
+    }
+    void forward(int n, int outputs) {
+        if (res.copies) check(cudaEventRecord(res.consumed[0], s));
+        for (int i = 0; i < blocks; i++) {
+            const auto &l = layers[i];
+            if (res.copies) {
+                // Slot i%2 is free after layer i-2 consumes it. This fork
+                // and join are part of the captured decode graph as well.
+                check(cudaStreamWaitEvent(res.copies, res.consumed[std::max(0, i - 1)]));
+                check(cudaMemcpyAsync(buffers[i % 2], l.streamed.data, l.copy_bytes, cudaMemcpyHostToDevice,
+                                      res.copies));
+                check(cudaEventRecord(res.ready[i], res.copies));
+            }
+            rms(x, l.pre, norm, n, hidden, s);
+            mat.prepare(norm, hidden, n);
+            mat.run(l.q, a, n);
+            mat.run(l.k, b, n);
+            mat.run(l.v, c, n);
+            attention(a, b, c, l.qn, l.kn, l.cache, cfg.context, cfg.kv, dev_pos, work, mix, n, s);
+            mat.prepare(mix, l.proj.width, n);
+            mat.run(l.proj, x, n, true);
+            rms(x, l.post, norm, n, hidden, s);
+            mat.prepare(norm, hidden, n);
+            mat.ffn(l.gate, l.up, a, b, n);
+            mat.prepare(a, ff, n);
+            mat.run(l.down, x, n, true, hidden);
+            if (res.copies) {
+                check(cudaStreamWaitEvent(s, res.ready[i]));
+                auto part = l.streamed;
+                part.data = buffers[i % 2];
+                mat.run(part, x + l.down.rows, n, true, hidden);
+                check(cudaEventRecord(res.consumed[i + 1], s));
+            }
+        }
+        if (outputs) {
+            rms(x + (n - outputs) * hidden, final_norm, norm, outputs, hidden, s);
+            if (!cpu_bytes) {
+                mat.prepare(norm, hidden, outputs);
+                project_head(outputs);
+                greedy(logits, dev_ids, outputs, vocab_size, s);
+            }
+        }
+        check(cudaGetLastError());
+    }
+    std::vector<int> consume(std::span<const int> tokens, bool project, bool verify) {
+        int n = int(tokens.size());
+        if (n < 1 || n > cfg.batch || pos + n > cfg.context ||
+            (verify && (!project || !cfg.draft || n > cfg.draft + 1)))
+            throw std::runtime_error("Invalid batch size or context exceeded");
+        if (pos >= next_check) {
+            rebalance();
+            next_check = pos + 8;
+        }
+        const auto to_float = ggml_get_type_traits(emb_type)->to_float;
+        for (int i = 0; i < n; i++) {
+            if (tokens[i] < 0 || tokens[i] >= vocab_size) throw std::runtime_error("Invalid token");
+            const auto *row = embeddings.data() + ggml_row_size(emb_type, hidden) * tokens[i];
+            to_float(row, emb_cpu + i * hidden, hidden);
+        }
+        saved = verify ? pos : -1;
+        check(cudaMemcpyAsync(dev_pos, &pos, sizeof(pos), cudaMemcpyHostToDevice, s));
+        check(cudaMemcpyAsync(x, emb_cpu, n * hidden * 4, cudaMemcpyHostToDevice, s));
+        const int outputs = verify ? n : int(project);
+        if (cfg.graphs && outputs == n) {
+            auto &exec = res.graphs[n];
+            if (!exec) {
+                check(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+                forward(n, outputs);
+                cudaGraph_t graph;
+                check(cudaStreamEndCapture(s, &graph));
+                auto err = cudaGraphInstantiate(&exec, graph, 0);
+                cudaGraphDestroy(graph);
+                check(err);
+            }
+            check(cudaGraphLaunch(exec, s));
+        } else
+            forward(n, outputs);
+        if (outputs && cpu_bytes) split_head(outputs);
+        if (outputs) check(cudaMemcpyAsync(ids_cpu, dev_ids, outputs * 4, cudaMemcpyDeviceToHost, s));
+        check(cudaStreamSynchronize(s));
+        pos += n;
+        return {ids_cpu, ids_cpu + outputs};
+    }
+};
+
+Engine::Engine(const std::string &path, Config cfg) : impl(std::make_unique<Impl>(path, cfg)) {}
+Engine::~Engine() = default;
+void Engine::reset() { impl->reset(); }
+int Engine::position() const { return impl->pos; }
+std::vector<int> Engine::consume(std::span<const int> tokens, bool project, bool verify) {
+    return impl->consume(tokens, project, verify);
+}
+void Engine::rollback() {
+    if (impl->saved < 0) throw std::logic_error("No verification to roll back");
+    // The old KV prefix is immutable. Rejected positions will be overwritten.
+    impl->pos = impl->saved;
+    impl->saved = -1;
+}
+void Engine::write_logits(const std::string &path) {
+    std::vector<float> values(vocab_size);
+    check(cudaMemcpy(values.data(), impl->logits, values.size() * 4, cudaMemcpyDeviceToHost));
+    auto *f = std::fopen(path.c_str(), "wbx");
+    if (!f) throw std::runtime_error("Cannot create logits file (already exists?)");
+    const auto written = std::fwrite(values.data(), sizeof(float), values.size(), f);
+    if (std::fclose(f) || written != values.size()) throw std::runtime_error("Logits write failed");
+}
+} // namespace qvl

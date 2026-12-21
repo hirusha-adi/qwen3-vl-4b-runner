@@ -1,2 +1,90 @@
-# qwen3.5-9b-runner
-A gimmick to run Qwen3.5-9B at max speeds with &lt;8GB of VRAM.
+# Qwen3-VL-4B-Instruct CUDA runner
+
+The default model is [Unsloth Qwen3-VL-4B-Instruct Q4_K_M](https://huggingface.co/unsloth/Qwen3-VL-4B-Instruct-GGUF/tree/main). The `qvl` executable runs one text prompt at a time with greedy decoding on a shared GPU. It uses a custom C++20 and CUDA forward pass in [src/engine.cpp](src/engine.cpp). For image prompts, use the [vision tool](#image-prompts) with the same model and the F16 projector.
+
+## Run
+
+From the repository root, after building and downloading the model, run
+
+```sh
+./build/bin/qvl -p 'Explain why a sunset looks red.' -n 128
+./build/bin/qvl -f my-long-prompt.txt -n 256
+printf 'The capital of France is' | ./build/bin/qvl --raw -n 8
+```
+
+The default is a single user message using the Instruct chat template. `--raw` completes plain text. Generated text goes to stdout and diagnostics go to stderr. See `./build/bin/qvl --help` for all options.
+
+## Download
+
+Use the Hugging Face CLI to download only the text model, about 2.5 GB. The model and any repacked weights stay in the ignored `models/` directory.
+
+```sh
+hf download unsloth/Qwen3-VL-4B-Instruct-GGUF Qwen3-VL-4B-Instruct-Q4_K_M.gguf \
+    --revision 00c00da0690c4b14b5539b02c4ea5d7c9102b35e --local-dir models
+echo "d4dcd426bfba75752a312b266b80fec8136fbaca13c62d93b7ac41fa67f0492b  models/Qwen3-VL-4B-Instruct-Q4_K_M.gguf" | sha256sum -c -
+```
+
+## Build from scratch
+
+The tested system used Linux, an RTX 5060, CUDA 13.5 with cuBLAS, GCC 15, CMake 3.28 or newer, Ninja, OpenMP and PCRE2 (8-bit). The build targets SM 120. The first configure downloads a SHA-256-pinned [llama.cpp revision](https://github.com/ggml-org/llama.cpp/tree/8ea3a8cca4b68d767486c86d16d291d6884ffcd3) for GGUF, CPU operations and CUDA quantization primitives. Its license is in [third_party/llama.cpp-LICENSE](third_party/llama.cpp-LICENSE).
+
+```sh
+./build.sh
+ctest --test-dir build --output-on-failure
+```
+
+Set `JOBS=4` for a smaller build or `BUILD_DIR=build-clean` for a separate build directory. `REFERENCE=1 ./build.sh` also builds `qvl-ref` and `llama-bench`. The reference and vision tools both use the full upstream CUDA backend, which takes longer to build.
+
+## Image prompts
+
+Download the matching vision projector (about 836 MB) and build the pinned llama.cpp multimodal CLI. This tool uses its own memory management and generation options.
+
+```sh
+hf download unsloth/Qwen3-VL-4B-Instruct-GGUF mmproj-F16.gguf \
+    --revision 00c00da0690c4b14b5539b02c4ea5d7c9102b35e --local-dir models
+echo "1b9f4e92f0fbda14d7d7b58baed86039b8a980fe503d9d6a9393f25c0028f1fc  models/mmproj-F16.gguf" | sha256sum -c -
+VISION=1 ./build.sh
+./build/bin/llama-mtmd-cli -m models/Qwen3-VL-4B-Instruct-Q4_K_M.gguf \
+    --mmproj models/mmproj-F16.gguf --no-mmproj-offload --image photo.jpg \
+    -p 'Describe this picture.' -c 4096 -n 128 --temp 0
+```
+
+## Memory and performance
+
+Qwen3-VL-4B uses 36 full-attention layers. The vocabulary projection shares weights with the input embedding table. The runner keeps a copy in RAM to dequantize just the selected input rows, and places the output projection on the GPU when space permits.
+
+- `--vram-headroom` targets 640 MiB of free VRAM by default. The runner can stream down-projection rows from RAM, offload output pages and split the vocabulary projection with eight CPU threads. `--gpu-head` keeps that computation on the GPU. Placement and rounding can affect near-tied predictions. The runner can exit if it cannot reclaim enough memory for the reserve.
+- The context starts at 4,096 tokens and grows to fit the prompt and output. `--ctx` sets a fixed capacity up to 262,144. The runner allocates the entire cache up front. Large contexts can push weights and cache layers into RAM. The table shows the combined cache size across all 36 layers, excluding weights and scratch space.
+- `--kv 4` is the default. Use `--kv 8` to reduce quantization error or `--kv 16` for FP16.
+- `--draft 7` proposes continuations from previously seen text and checks up to seven tokens in one pass. Rejected proposals rewind the cache position. This works best on repeated text. New prose may slow down. Batched arithmetic can round differently, so drafting can change the output. It is off by default.
+
+| Context capacity | INT4 KV | INT8 KV | FP16 KV |
+|---:|---:|---:|---:|
+| 4,096 | 162 MiB | 306 MiB | 576 MiB |
+| 32,768 | 1,296 MiB | 2,448 MiB | 4,608 MiB |
+| 65,536 | 2,592 MiB | 4,896 MiB | 9,216 MiB |
+
+The decode path uses CUDA Graphs, K-quant matrix-vector kernels, fused gate/up/SwiGLU, grouped-query attention and GPU argmax. Longer prompts use tiled dequantization and Tensor Core GEMM.
+
+### Optional compact copy
+
+`--compact` selects a separate lossy 4B repack. The packer refuses to overwrite an existing file and leaves the input unchanged. Requantizing can change answers. The `head` level changes both the input embeddings and output projection because the weights are shared. The `down` level also converts eligible FFN down projections. The `all` level converts all Q5_K and Q6_K tensors to Q4_K.
+
+```sh
+./build/bin/qvl-pack models/Qwen3-VL-4B-Instruct-Q4_K_M.gguf models/qwen3-vl-4b-compact.gguf --level all
+./build/bin/qvl --compact -p 'Write a small CSV reader in Python.' -n 256
+```
+
+## Check correctness and speed
+
+```sh
+python3 tests/integration.py
+python3 tests/long_context.py
+./build/bin/qvl -p 'Compute the Fibonacci sequence in C++ and print it.' -c 2048 --depth 512 -n 129 --bench 3
+```
+
+The CUDA tests exercise attention and packed projections. The integration test checks the Instruct template, raw token IDs, a repeated continuation and draft rejection. It also compares logits when `qvl-ref` is available. The long test asks for one fact embedded in a large archive. These are smoke tests. Retrieval at the maximum context has not been evaluated.
+
+For manual comparisons, save prompt IDs and FP32 logits with `--ids` and `--logits`. Pass the IDs to qvl-ref and compare both rows with `python3 tools/compare.py reference.f32 actual.f32`. Use `--kv 16` for a closer comparison with the CPU reference.
+
+`--bench` warms up, resets model state between runs and generates a fixed number of tokens even after an end marker. `--depth` truncates or cycles the tokenized input to the requested length. Prefill includes the first prediction. Decode excludes that first token, so `-n 129` measures 128 more tokens. Times exclude model loading and tokenization.

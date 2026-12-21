@@ -1,0 +1,22 @@
+#pragma once
+
+#include <cstddef>
+#include <cuda_runtime_api.h>
+
+namespace qvl {
+
+// Cache is per full-attention layer. One scratch allocation can serve all layers.
+size_t kv_bytes(int capacity, int bits);
+size_t attn_work_floats(int capacity, int batch);
+
+// Enqueue a causal chunk at *pos. All buffers, including pos, are on device.
+// The caller validates 0 <= *pos <= capacity - n and bits in {4,8,16}.
+// Qwen3-VL: q[n][32][128], k/v[n][8][128], qn/kn[128], out[n][32][128].
+// Text uses *pos + t + rope_offset. An image chunk supplies absolute
+// image_pos[n][3] coordinates (time, row, column) instead. Cache indices
+// and causal masking always use *pos + t.
+void attention(const float *q, const float *k, const float *v, const float *qn, const float *kn, void *cache,
+               int capacity, int bits, const int *pos, float *work, float *out, int n, cudaStream_t stream,
+               int rope_offset = 0, const int *image_pos = nullptr);
+
+} // namespace qvl

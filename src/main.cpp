@@ -1,0 +1,262 @@
+#include "engine.h"
+#include "tokenizer.h"
+
+#include <algorithm>
+#include <charconv>
+#include <chrono>
+#include <cstdio>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string_view>
+#include <unordered_map>
+
+namespace {
+using Clock = std::chrono::steady_clock;
+using Tokens = std::vector<int>;
+double elapsed(Clock::time_point start) { return std::chrono::duration<double>(Clock::now() - start).count(); }
+
+struct Options {
+    qvl::Config cfg;
+    std::string model = "models/Qwen3-VL-4B-Instruct-Q4_K_M.gguf";
+    std::string prompt, file, ids, logits;
+    int count = 128, repeats = 1, depth = 0;
+    bool raw = false, bench = false, fixed_batch = false, explicit_context = false;
+};
+
+void usage() {
+    std::cout << R"(qvl - single-sequence greedy text inference on CUDA
+  -m, --model PATH    default models/Qwen3-VL-4B-Instruct-Q4_K_M.gguf
+  --compact           use the lossy models/qwen3-vl-4b-compact.gguf copy
+  -p, --prompt TEXT   user message (otherwise read stdin)
+  -f, --file PATH     read prompt from disk
+  -n, --tokens N      max output tokens (default 128)
+  --raw               complete text without the Qwen chat template
+  -c, --ctx N         context capacity (default 4096, auto-grow for long inputs)
+  --kv 4|8|16         symmetric INT4, INT8 or FP16 cache (default 4)
+  --batch N           prompt chunk size 1..512 (default adaptive)
+  --reserve N         keep N MiB available for other apps (default 640)
+  --vram-headroom N   alias for --reserve
+  --draft N           verify up to N matched suffix tokens (0..7, default 0)
+  --gpu-head          compute all output rows on GPU even during offload
+  --no-graph          submit decode kernels individually
+  --bench N           repeat after warm-up, measure fixed length, suppress output
+  --depth N           cycle prompt to exactly N input tokens for benchmarking
+  --ids PATH          save prompt token IDs for qvl-ref
+  --logits PATH       save raw FP32 next-token logits after prompt
+)";
+}
+Options parse(int argc, char **argv) {
+    Options o;
+    for (int i = 1; i < argc; ++i) {
+        std::string opt = argv[i];
+        auto next = [&] {
+            if (++i == argc) throw std::runtime_error("Missing value for " + opt);
+            return std::string_view(argv[i]);
+        };
+        auto number = [&](int lo, int hi) {
+            auto s = next();
+            int x;
+            auto [p, e] = std::from_chars(s.data(), s.data() + s.size(), x);
+            if (e != std::errc() || p != s.end() || x < lo || x > hi)
+                throw std::runtime_error("Invalid " + opt + " value");
+            return x;
+        };
+        if (opt == "--model" || opt == "-m")
+            o.model = next();
+        else if (opt == "--compact")
+            o.model = "models/qwen3-vl-4b-compact.gguf";
+        else if (opt == "--prompt" || opt == "-p")
+            o.prompt = next();
+        else if (opt == "--file" || opt == "-f")
+            o.file = next();
+        else if (opt == "--raw")
+            o.raw = true;
+        else if (opt == "--gpu-head")
+            o.cfg.cpu_head = false;
+        else if (opt == "--no-graph")
+            o.cfg.graphs = false;
+        else if (opt == "--ids")
+            o.ids = next();
+        else if (opt == "--logits")
+            o.logits = next();
+        else if (opt == "--tokens" || opt == "-n")
+            o.count = number(1, 262144);
+        else if (opt == "--bench") {
+            o.bench = true;
+            o.repeats = number(1, 100);
+        } else if (opt == "--depth")
+            o.depth = number(1, 262144);
+        else if (opt == "--ctx" || opt == "-c") {
+            o.cfg.context = number(1, 262144);
+            o.explicit_context = true;
+        } else if (opt == "--batch") {
+            o.cfg.batch = number(1, 512);
+            o.fixed_batch = true;
+        } else if (opt == "--reserve" || opt == "--vram-headroom")
+            o.cfg.reserve = number(0, 8192);
+        else if (opt == "--draft")
+            o.cfg.draft = number(0, 7);
+        else if (opt == "--kv")
+            o.cfg.kv = number(4, 16);
+        else if (opt == "-h" || opt == "--help") {
+            usage();
+            std::exit(0);
+        } else
+            throw std::runtime_error("Unknown option " + opt);
+    }
+    if (o.cfg.kv != 4 && o.cfg.kv != 8 && o.cfg.kv != 16) throw std::runtime_error("--kv must be 4, 8 or 16");
+    if (o.depth && !o.bench) throw std::runtime_error("--depth requires --bench");
+    if (!o.file.empty()) {
+        if (!o.prompt.empty()) throw std::runtime_error("Specify a prompt or a file");
+        std::ifstream in(o.file);
+        if (!in) throw std::runtime_error("Cannot read " + o.file);
+        o.prompt.assign(std::istreambuf_iterator<char>(in), {});
+    } else if (o.prompt.empty())
+        o.prompt.assign(std::istreambuf_iterator<char>(std::cin), {});
+    if (o.prompt.empty()) throw std::runtime_error("Empty prompt");
+    return o;
+}
+
+Tokens tokenize(const Options &o, const qvl::Tokenizer &tok) {
+    if (o.raw) return tok.encode(o.prompt);
+    auto ids = tok.encode("<|im_start|>user\n");
+    auto content = tok.encode(o.prompt, false);
+    auto end = tok.encode("<|im_end|>\n<|im_start|>assistant\n");
+    ids.insert(ids.end(), content.begin(), content.end());
+    ids.insert(ids.end(), end.begin(), end.end());
+    return ids;
+}
+
+// History is append-only. A 4-gram index proposes an earlier continuation,
+// and an exact suffix check selects among the most recent occurrences.
+struct Lookup {
+    const Tokens &history;
+    std::unordered_multimap<uint64_t, int> hits;
+    int indexed = 4;
+    uint64_t hash(int end) const {
+        uint64_t key = 0;
+        for (int i = end - 4; i < end; i++) key = key * 1000003 + history[i];
+        return key;
+    }
+    Tokens propose(int limit) {
+        int end = int(history.size());
+        if (end < 6 || limit <= 0) return {};
+        while (indexed < end) {
+            hits.emplace(hash(indexed), indexed);
+            ++indexed;
+        }
+        auto [it, stop] = hits.equal_range(hash(end));
+        int best = 0, from = 0, tried = 0;
+        for (; it != stop && tried++ < 16; ++it) {
+            int j = it->second, len = 0;
+            while (len < j && len < 64 && history[end - 1 - len] == history[j - 1 - len]) ++len;
+            if (len >= 4 && len > best) {
+                best = len;
+                from = j;
+            }
+        }
+        if (!best) return {};
+        if (best < 6) limit = std::min(2, limit);
+        Tokens out;
+        for (int i = 0; i < limit; i++) out.push_back(history[from + i % (end - from)]);
+        return out;
+    }
+};
+
+void run(qvl::Engine &engine, const qvl::Tokenizer &tok, const Options &o, const Tokens &prompt, int rep) {
+    engine.reset();
+    Tokens history = prompt;
+    Lookup lookup{history, {}};
+    auto start = Clock::now();
+    Tokens result;
+    for (size_t i = 0; i < prompt.size(); i += o.cfg.batch) {
+        size_t n = std::min<size_t>(o.cfg.batch, prompt.size() - i);
+        result = engine.consume(std::span(prompt).subspan(i, n), i + n == prompt.size());
+    }
+    double pp = elapsed(start);
+    if (rep == 0 && !o.logits.empty()) engine.write_logits(o.logits);
+    int emitted = 0, proposed = 0, accepted = 0, steps = 0, cooldown = 0;
+    auto emit = [&](int id) {
+        if (!o.bench && tok.eog(id)) return false;
+        if (!o.bench) std::cout << tok.piece(id) << std::flush;
+        history.push_back(id);
+        return ++emitted < o.count;
+    };
+    bool more = emit(result[0]);
+    start = Clock::now();
+    while (more) {
+        int anchor = history.back();
+        Tokens draft;
+        if (o.cfg.draft && cooldown == 0) {
+            draft = lookup.propose(std::min(o.cfg.draft, o.count - emitted - 1));
+        }
+        ++steps;
+        if (draft.empty()) {
+            if (cooldown) --cooldown;
+            more = emit(engine.consume({&anchor, 1}, true)[0]);
+            continue;
+        }
+        Tokens input{anchor};
+        input.insert(input.end(), draft.begin(), draft.end());
+        auto next = engine.consume(input, true, true);
+        int good = 0;
+        while (good < int(draft.size()) && next[good] == draft[good]) ++good;
+        accepted += good;
+        proposed += draft.size();
+        if (good < int(draft.size())) {
+            engine.rollback();
+            // Restore the state frontier through the last accepted input.
+            engine.consume(std::span(input).first(good + 1), false);
+            if (good == 0) cooldown = 8;
+        }
+        for (int j = 0; j <= good && more; j++) more = emit(next[j]);
+    }
+    double tg = elapsed(start);
+    if (!o.bench) std::cout << '\n' << std::flush;
+    int generated = std::max(0, emitted - 1);
+    std::fprintf(stderr,
+                 "run=%d prompt=%zu prefill=%.1f tok/s ttft=%.2f ms generated=%d decode=%.2f tok/s steps=%d "
+                 "accepted=%d/%d\n",
+                 rep + 1, prompt.size(), prompt.size() / pp, 1000 * pp, generated, tg > 0 ? generated / tg : 0.0,
+                 steps, accepted, proposed);
+}
+} // namespace
+
+int main(int argc, char **argv) try {
+    auto o = parse(argc, argv);
+    auto start = Clock::now();
+    qvl::Tokenizer tok(o.model);
+    auto prompt = tokenize(o, tok);
+    if (prompt.empty()) throw std::runtime_error("Tokenizer returned no prompt");
+    if (o.depth) {
+        auto orig = prompt.size();
+        prompt.resize(o.depth);
+        for (size_t i = orig; i < prompt.size(); i++) prompt[i] = prompt[i % orig];
+    }
+    const auto required = prompt.size() + o.count - 1;
+    if (!o.explicit_context && required <= 262144) o.cfg.context = std::max(o.cfg.context, int(required));
+    if (required > size_t(o.cfg.context)) throw std::runtime_error("Prompt plus output exceeds the context");
+    if (!o.fixed_batch) o.cfg.batch = prompt.size() <= 64 ? 8 : std::min<int>(512, prompt.size());
+    if (o.cfg.draft && o.cfg.batch < o.cfg.draft + 1)
+        throw std::runtime_error("Increase --batch to cover --draft + 1");
+    if (!o.ids.empty()) {
+        FILE *f = std::fopen(o.ids.c_str(), "wx");
+        if (!f) throw std::runtime_error("Cannot create token ID file (already exists?)");
+        for (int id : prompt) std::fprintf(f, "%d ", id);
+        if (std::fclose(f)) throw std::runtime_error("Token ID write failed");
+    }
+    qvl::Engine engine(o.model, o.cfg);
+    std::fprintf(stderr, "load=%.2f s context=%d kv=%d batch=%d graphs=%d draft=%d\n", elapsed(start),
+                 o.cfg.context, o.cfg.kv, o.cfg.batch, int(o.cfg.graphs), o.cfg.draft);
+    if (o.bench) {
+        engine.consume(std::span(prompt).first(1), true);
+        if (o.cfg.batch > 8 && prompt.size() > 1)
+            engine.consume(std::span(prompt).first(std::min<size_t>(o.cfg.batch, prompt.size() - 1)), false);
+    }
+    for (int r = 0; r < o.repeats; r++) run(engine, tok, o, prompt, r);
+    return 0;
+} catch (const std::exception &e) {
+    std::fprintf(stderr, "qvl: %s\n", e.what());
+    return 1;
+}

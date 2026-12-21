@@ -1,0 +1,5 @@
+/build*/
+/other/
+/models/
+*.gguf
+__pycache__/
