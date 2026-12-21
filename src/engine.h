@@ -6,12 +6,14 @@
 #include <vector>
 
 namespace qvl {
+struct Image;
 struct Config {
     int context = 4096;
     int kv = 4;
     int batch = 256;
     int reserve = 640; // MiB for desktop and lazy runtime allocations
     int draft = 0;
+    bool image = false;
     bool graphs = true;
     bool cpu_head = true;
 };
@@ -27,6 +29,7 @@ class Engine {
     // Process a chunk. A verify chunk returns the greedy next IDs for all
     // inputs. Ordinary prefill can skip the expensive vocabulary projection.
     std::vector<int> consume(std::span<const int> tokens, bool project, bool verify = false);
+    void consume_image(const Image &image);
     void keep_verified(int count);
     void write_logits(const std::string &path);
     int position() const;

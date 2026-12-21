@@ -32,5 +32,6 @@ struct Projection {
     void ffn(const Matrix &gate, const Matrix &up, float *y, float *tmp, int n);
 };
 void rms(const float *x, const float *scale, float *out, int n, int width, cudaStream_t stream);
+void add_feature(float *x, const float *feature, int n, cudaStream_t stream);
 void greedy(const float *logits, int *out, int n, int vocab_size, cudaStream_t stream);
 } // namespace qvl

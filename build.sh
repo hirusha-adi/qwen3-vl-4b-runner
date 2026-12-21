@@ -10,6 +10,3 @@ cmake --build "$dir" --parallel "${JOBS:-8}" --target qvl qvl-pack test_attentio
 if [[ "${REFERENCE:-0}" == 1 ]]; then
     cmake --build "$dir" --parallel "${JOBS:-8}" --target qvl-ref llama-bench
 fi
-if [[ "${VISION:-0}" == 1 ]]; then
-    cmake --build "$dir" --parallel "${JOBS:-8}" --target llama-mtmd-cli
-fi

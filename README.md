@@ -1,6 +1,6 @@
 # Qwen3-VL-4B-Instruct CUDA runner
 
-The default model is [Unsloth Qwen3-VL-4B-Instruct Q4_K_M](https://huggingface.co/unsloth/Qwen3-VL-4B-Instruct-GGUF/tree/main). The `qvl` executable runs one text prompt at a time with greedy decoding on a shared GPU. It uses a custom C++20 and CUDA forward pass in [src/engine.cpp](src/engine.cpp). For image prompts, use the [vision tool](#image-prompts) with the same model and the F16 projector.
+The default model is [Unsloth Qwen3-VL-4B-Instruct Q4_K_M](https://huggingface.co/unsloth/Qwen3-VL-4B-Instruct-GGUF/tree/main). The `qvl` executable runs one text or image prompt at a time with greedy decoding on a shared GPU. It uses a custom C++20 and CUDA forward pass in [src/engine.cpp](src/engine.cpp). For [image prompts](#image-prompts), add the matching F16 projector. See [the architecture guide](docs/architecture.md) for the model dimensions, image processing and CUDA kernels.
 
 ## Run
 
@@ -33,21 +33,21 @@ The tested system used Linux, an RTX 5060, CUDA 13.5 with cuBLAS, GCC 15, CMake 
 ctest --test-dir build --output-on-failure
 ```
 
-Set `JOBS=4` for a smaller build or `BUILD_DIR=build-clean` for a separate build directory. `REFERENCE=1 ./build.sh` also builds `qvl-ref` and `llama-bench`. The reference and vision tools both use the full upstream CUDA backend, which takes longer to build.
+Set `JOBS=4` for a smaller build or `BUILD_DIR=build-clean` for a separate build directory. `REFERENCE=1 ./build.sh` also builds `qvl-ref` and `llama-bench`. The default build compiles the full upstream CUDA backend for image encoding. For a quicker build with CPU image encoding, run `BUILD_DIR=build-cpu-vision ./build.sh -DGGML_CUDA=OFF`. The language decoder always uses CUDA.
 
 ## Image prompts
 
-Download the matching vision projector (about 836 MB) and build the pinned llama.cpp multimodal CLI. This tool uses its own memory management and generation options.
+Download the matching vision projector (about 836 MB). Pass one still image and a text prompt to the same runner.
 
 ```sh
 hf download unsloth/Qwen3-VL-4B-Instruct-GGUF mmproj-F16.gguf \
     --revision 00c00da0690c4b14b5539b02c4ea5d7c9102b35e --local-dir models
 echo "1b9f4e92f0fbda14d7d7b58baed86039b8a980fe503d9d6a9393f25c0028f1fc  models/mmproj-F16.gguf" | sha256sum -c -
-VISION=1 ./build.sh
-./build/bin/llama-mtmd-cli -m models/Qwen3-VL-4B-Instruct-Q4_K_M.gguf \
-    --mmproj models/mmproj-F16.gguf --no-mmproj-offload --image photo.jpg \
-    -p 'Describe this picture.' -c 4096 -n 128 --temp 0
+./build/bin/qvl --image photo.jpg -p 'Describe this picture.' -n 128
+python3 tests/vision.py
 ```
+
+The default projector path is `models/mmproj-F16.gguf`. Override it with `--mmproj PATH`. The runner encodes the image with llama.cpp’s libmtmd and frees the projector before loading the decoder. The `image_encode` time includes projector setup. It is part of `load` and excluded from prefill and decode rates. Benchmark repetitions reuse the encoded image.
 
 ## Memory and performance
 

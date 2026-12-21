@@ -171,6 +171,10 @@ void launch(const Matrix &m, const block_q8_1 *x, float *y, int n, int stride, b
             go.template operator()<1>();
     }
 }
+__global__ void add_feature_kernel(float *x, const float *feature) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    x[i] += feature[i];
+}
 __global__ void activation(float *gate, const float *up) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     float g = gate[i];
@@ -251,6 +255,9 @@ template <int size, int parts> __global__ void best(const float *logits, int *ou
 
 } // namespace
 
+void add_feature(float *x, const float *feature, int n, cudaStream_t stream) {
+    add_feature_kernel<<<n * hidden_width / 256, 256, 0, stream>>>(x, feature);
+}
 void greedy(const float *logits, int *out, int n, int vocab_size, cudaStream_t stream) {
     if (vocab_size != vocabulary) throw std::logic_error("Unexpected vocabulary size");
     // Caller provides (1+2*128) ints of scratch per row.

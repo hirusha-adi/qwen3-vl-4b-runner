@@ -1,4 +1,5 @@
 #include "engine.h"
+#include "vision.h"
 #include "cpu_head.h"
 #include "projection.h"
 #include "attention.h"
@@ -140,6 +141,12 @@ struct Reader {
         require("attention.key_length", head_dim);
         require("attention.value_length", head_dim);
         require("rope.freq_base", 5000000);
+        constexpr int32_t sections[] = {24, 20, 20, 0};
+        const auto rope = gguf_find_key(ctx.get(), "qwen3vl.rope.dimension_sections");
+        if (rope < 0 || gguf_get_kv_type(ctx.get(), rope) != GGUF_TYPE_ARRAY ||
+            gguf_get_arr_type(ctx.get(), rope) != GGUF_TYPE_INT32 || gguf_get_arr_n(ctx.get(), rope) != 4 ||
+            std::memcmp(gguf_get_arr_data(ctx.get(), rope), sections, sizeof(sections)) != 0)
+            throw std::runtime_error("Unsupported Qwen3-VL rotary dimension sections");
         require("attention.layer_norm_rms_epsilon", 1e-6f);
         require("n_deepstack_layers", 3);
         auto i = gguf_find_key(ctx.get(), "qvl.pack.level");
@@ -168,6 +175,9 @@ struct Engine::Impl {
     Resources res;
     cudaStream_t s = res.stream;
     int pos = 0, saved = -1;
+    int rope_offset = 0, graph_offset = 0;
+    int *image_pos = nullptr;
+    float *features = nullptr;
     Projection mat{};
     std::array<Layer, blocks> layers{};
     std::vector<char> embeddings;
@@ -207,6 +217,10 @@ struct Engine::Impl {
         }
         mat.quant = res.alloc(std::max(batch * 2, verify_max * 3) * ff);
         auto floats = [this](size_t n) { return (float *)res.alloc(n * 4); };
+        if (cfg.image) {
+            features = floats(3 * batch * hidden);
+            image_pos = (int *)res.alloc(3 * batch * sizeof(int));
+        }
         x = floats(batch * hidden);
         norm = floats(batch * hidden);
         mix = floats(batch * attention_width);
@@ -486,9 +500,10 @@ struct Engine::Impl {
     void reset() {
         next_check = 0;
         pos = 0;
+        rope_offset = 0;
         saved = -1;
     }
-    void forward(int n, int outputs) {
+    void forward(int n, int outputs, bool image = false) {
         if (res.copies) check(cudaEventRecord(res.consumed[0], s));
         for (int i = 0; i < blocks; i++) {
             const auto &l = layers[i];
@@ -508,7 +523,7 @@ struct Engine::Impl {
             mat.run(l.k, b, n);
             mat.run(l.v, c, n);
             attention(cache_only ? nullptr : a, b, c, l.qn, l.kn, l.cache, cfg.context, cfg.kv, dev_pos, work,
-                      cache_only ? nullptr : mix, n, s);
+                      cache_only ? nullptr : mix, n, s, rope_offset, image ? image_pos : nullptr);
             if (cache_only) break;
             mat.prepare(mix, l.proj.width, n);
             mat.run(l.proj, x, n, true);
@@ -523,6 +538,8 @@ struct Engine::Impl {
                 mat.run(part, x + l.down.rows, n, true, hidden);
                 check(cudaEventRecord(res.consumed[i + 1], s));
             }
+            // DeepStack adds a distinct vision feature after each of the first three layers.
+            if (image && i < 3) add_feature(x, features + i * n * hidden, n, s);
         }
         if (outputs) {
             const auto *last = x + (n - outputs) * hidden;
@@ -535,6 +552,35 @@ struct Engine::Impl {
             }
         }
         check(cudaGetLastError());
+    }
+    void consume_image(const Image &image) {
+        const size_t rows = image.positions.size() / 3;
+        if (!cfg.image || !rows || rows * 3 != image.positions.size() || rows > size_t(cfg.context - pos) ||
+            image.span < 1 || size_t(image.span) > rows || image.embeddings.size() != rows * 4 * hidden)
+            throw std::runtime_error("Invalid image features or context exceeded");
+
+        saved = -1;
+        auto coords = image.positions;
+        for (auto &coord : coords) coord += pos + rope_offset;
+        constexpr size_t stride = hidden * sizeof(float);
+        for (int first = 0; first < int(rows); first += cfg.batch) {
+            rebalance();
+            const int n = std::min(cfg.batch, int(rows) - first);
+            check(cudaMemcpyAsync(dev_pos, &pos, sizeof(pos), cudaMemcpyHostToDevice, s));
+            check(cudaMemcpyAsync(image_pos, coords.data() + 3 * first, n * 3 * sizeof(int), cudaMemcpyHostToDevice,
+                                  s));
+            for (int j = 0; j < 4; ++j) {
+                auto *dst = j == 0 ? x : features + (j - 1) * n * hidden;
+                const auto *src = image.embeddings.data() + (4 * first + j) * hidden;
+                check(cudaMemcpy2DAsync(dst, stride, src, 4 * stride, stride, n, cudaMemcpyHostToDevice, s));
+            }
+            forward(n, 0, true);
+            check(cudaStreamSynchronize(s));
+            pos += n;
+        }
+        // Each patch owns a KV row, but the next text token advances by the
+        // larger spatial dimension of the patch grid.
+        rope_offset += image.span - int(rows);
     }
     std::vector<int> consume(std::span<const int> tokens, bool project, bool verify) {
         int n = int(tokens.size());
@@ -556,6 +602,11 @@ struct Engine::Impl {
         check(cudaMemcpyAsync(x, emb_cpu, n * hidden * 4, cudaMemcpyHostToDevice, s));
         const int outputs = verify ? n : int(project);
         if (cfg.graphs && outputs == n) {
+            // Captured RoPE offsets are scalar kernel arguments.
+            if (graph_offset != rope_offset) {
+                res.clear_graphs();
+                graph_offset = rope_offset;
+            }
             auto &exec = res.graphs[n];
             if (!exec) {
                 check(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
@@ -584,6 +635,7 @@ int Engine::position() const { return impl->pos; }
 std::vector<int> Engine::consume(std::span<const int> tokens, bool project, bool verify) {
     return impl->consume(tokens, project, verify);
 }
+void Engine::consume_image(const Image &image) { impl->consume_image(image); }
 void Engine::keep_verified(int count) {
     if (impl->saved < 0 || count < 1 || count > impl->pos - impl->saved)
         throw std::logic_error("Invalid verified prefix");
