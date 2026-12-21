@@ -18,13 +18,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class Worker:
-    def __init__(self, *args, binary=ROOT / "build/bin/qvl"):
+    def __init__(self, *args, binary=ROOT / "build/bin/qvl", stderr=None):
         self._lock = Lock()
         self._active = None
-        # Keep diagnostics on the parent's stderr, separate from JSON replies.
+        # Inherit diagnostics by default. A log file can capture placement and load times.
         self.process = subprocess.Popen(
             [Path(binary).resolve(), "--stdio", *args], cwd=ROOT,
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, encoding="utf-8", bufsize=1,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, encoding="utf-8", bufsize=1,
         )
 
     def _send(self, message):
