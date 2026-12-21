@@ -1,0 +1,3 @@
+Write a complete C++20 program that reads nonnegative integer indices from standard input and prints the corresponding Fibonacci numbers. Here is an example input file.
+7 20 33 46 59 72 85 7 20 33 46 59 72 85 7 20 33 46 59 72 85 7 20 33 46 59 72 85 7 20 33 46 59 72 85 7 20 33 46 59 72 85 7 20 33 46 59 72 85 7 20 33 46 59 72 85 7 20 33 46 59 72 85 7 20 33 46 59 72 85 7 20 33 46 59 72 85 7 20 33 46 59 72 85 7 20 33 46 59 72 85 7 20 33 46 59 72 85 7 20 33 46 59 72 85 7 20 33 46 59 72 85 7 20 33 46 59 72 85 7 20 33 46 59 72 85 7 20 33 46 59 72 85 7 20 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 01
+Use fast doubling and include tests for edge cases. Explain the implementation line by line and discuss time and space complexity in detail.

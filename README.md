@@ -83,6 +83,13 @@ python3 tests/long_context.py
 ./build/bin/qvl -p 'Compute the Fibonacci sequence in C++ and print it.' -c 2048 --depth 512 -n 129 --bench 3
 ```
 
+For a matched 512-token coding prompt, build the comparison target and run the benchmark. It uses qvl, the pinned llama.cpp library and the local Ollama tag `qwen3-vl:4b-instruct-q4_K_M`. The script skips a busy Ollama server. Use `--skip-ollama` if the service is unavailable.
+
+```sh
+cmake --build build --target qvl-llama-bench
+python3 tools/benchmark.py --kv 16 --repeats 5
+```
+
 The CUDA tests exercise attention and packed projections. The integration test checks the Instruct template, raw token IDs, a repeated continuation and draft rejection. It also compares logits when `qvl-ref` is available. The long test asks for one fact embedded in a large archive. These are smoke tests. Retrieval at the maximum context has not been evaluated.
 
 For manual comparisons, save prompt IDs and FP32 logits with `--ids` and `--logits`. Pass the IDs to qvl-ref and compare both rows with `python3 tools/compare.py reference.f32 actual.f32`. Use `--kv 16` for a closer comparison with the CPU reference.

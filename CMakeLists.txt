@@ -47,3 +47,6 @@ foreach(test IN ITEMS attention projection)
     target_link_libraries(test_${test} PRIVATE qvl-kernels)
     add_test(NAME ${test} COMMAND test_${test})
 endforeach()
+
+add_executable(qvl-llama-bench EXCLUDE_FROM_ALL tools/llama_ids.cpp)
+target_link_libraries(qvl-llama-bench PRIVATE llama ggml)
