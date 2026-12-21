@@ -3,6 +3,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
+#include <algorithm>
 #include <type_traits>
 
 namespace qvl {
@@ -15,6 +16,7 @@ constexpr int Group = Q / KV;
 constexpr int Width = D / 32; // channels per lane
 constexpr int ScaleLanes = 32 / Width;
 constexpr int Tile = 16;
+constexpr int VerifyMax = 8;      // anchor plus up to seven proposed tokens
 constexpr int PartStride = D + 8; // FP32 numerator, maximum, sum, alignment
 constexpr float Eps = 1.0e-6f;
 constexpr float Log2Scale = 1.4426950408889634f / 11.3137085f; // log2(e) / sqrt(D)
@@ -156,9 +158,14 @@ __global__ void prepare(const float *q, const float *k, const float *v, const fl
 
 // Multiple independent online softmax reductions per key head. Keep the
 // launch shape fixed through CUDA Graph replay and bound work by *pos.
+constexpr int TokensPerPart = 8;
 __device__ __forceinline__ int active_parts(int end, int parts, bool prefill) {
-    return min(parts, prefill ? (end + 127) / 128 : (end + 7) / 8);
+    return min(parts, prefill ? (end + 127) / 128 : (end + TokensPerPart - 1) / TokensPerPart);
 }
+
+// Every verification row must use the same reduction order as one-token
+// decode. Only omit parts that can never be active within this context.
+int verification_parts(int capacity) { return std::min(D, (capacity + TokensPerPart - 1) / TokensPerPart); }
 
 template <int Bits>
 __global__ void decode(Cache<Bits> cache, const int *pos, const half *query, int parts, float *partial) {
@@ -391,7 +398,7 @@ void run(const float *q, const float *k, const float *v, const float *qn, const 
     auto *partial = work + n * Q * D / 2;
     int parts;
     if (n < Tile) {
-        parts = D / n; // At most one part per thread in finish.
+        parts = n > 1 && n <= VerifyMax ? verification_parts(capacity) : D / n;
         decode<<<dim3((parts + 3) / 4, KV, n), dim3(32, 4), 0, stream>>>(cache, pos, query, parts, partial);
     } else {
         const int tiles = (n + Tile - 1) / Tile;
@@ -407,9 +414,10 @@ size_t kv_bytes(int capacity, int bits) {
     return size_t(capacity) * KV * 2 * (D * bits / 8 + (bits == 16 ? 0 : (D / 32) * sizeof(half)));
 }
 
-size_t attn_work_floats(int, int batch) {
+size_t attn_work_floats(int capacity, int batch) {
     // Upper bound on n * parts for every n <= batch, including short tails.
-    const int rows = batch < Tile ? D : (batch < 512 ? 512 : batch);
+    const int verify = std::min(batch, VerifyMax) * verification_parts(capacity);
+    const int rows = std::max(verify, batch < Tile ? D : std::max(512, batch));
     return size_t(batch) * Q * D / 2 + size_t(rows) * Q * PartStride;
 }
 

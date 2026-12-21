@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -171,6 +172,38 @@ bool test(const Inputs &x, int bits) {
     return worst_ref < 0.002 && worst_pair < 0.001;
 }
 
+// Match successive greedy steps bit for bit, including windows crossing
+// a softmax split and windows beyond the 128-part limit.
+bool verify_parity(const Inputs &x, int start) {
+    constexpr int bits = 16, window = 8;
+    const int cap = start + window;
+    Buffer<int> pos(cap);
+    std::iota(pos.p, pos.p + cap, 0);
+    Buffer<unsigned char> cache(qvl::kv_bytes(cap, bits));
+    Buffer<float> work(qvl::attn_work_floats(cap, window));
+    Buffer<float> results(window * window * Width);
+    check(cudaMemset(cache.p, 0xff, qvl::kv_bytes(cap, bits)));
+    for (int t = 0; t < start; t += N) {
+        qvl::attention(nullptr, x.k.p, x.v.p, nullptr, x.kn.p, cache.p, cap, bits, pos.p + t, nullptr, nullptr,
+                       std::min(N, start - t), nullptr);
+    }
+    auto run = [&](int i, int count, float *out) {
+        qvl::attention(x.q.p + i * Width, x.k.p + i * KVWidth, x.v.p + i * KVWidth, x.qn.p, x.kn.p, cache.p, cap,
+                       bits, pos.p + start + i, work.p, out, count, nullptr, start >= 18 ? -18 : 0);
+    };
+    for (int i = 0; i < window; ++i) run(i, 1, results.p + i * Width);
+    for (int n = 2; n <= window; ++n) run(0, n, results.p + (n - 1) * window * Width);
+    check(cudaGetLastError());
+    check(cudaDeviceSynchronize());
+    for (int n = 2; n <= window; ++n) {
+        if (std::memcmp(results.p, results.p + (n - 1) * window * Width, n * Width * sizeof(float))) {
+            std::fprintf(stderr, "Verification differs from sequential decode at position %d, n=%d\n", start, n);
+            return false;
+        }
+    }
+    return true;
+}
+
 // A rectangular image spans two chunks. Text resumes at the longest
 // image dimension while the cache continues past every image token.
 bool image_context(const Inputs &x, int bits) {
@@ -290,6 +323,7 @@ int main() {
     std::printf("Attention with %d heads of width %d\n", H, D);
     Inputs inputs;
     bool ok = true;
+    for (int start : {0, 7, 127, 255, 511, 1023, 4096}) ok &= verify_parity(inputs, start);
     for (int bits : {16, 8, 4}) {
         ok &= test(inputs, bits);
         ok &= image_context(inputs, bits);

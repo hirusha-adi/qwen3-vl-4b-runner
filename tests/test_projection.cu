@@ -1,7 +1,9 @@
 #include "../src/projection.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <random>
@@ -10,7 +12,7 @@
 namespace {
 
 using namespace qvl;
-constexpr int rows = 128;
+constexpr int rows = 256;
 
 template <class T> struct Buffer {
     T *p;
@@ -22,7 +24,7 @@ template <class T> struct Buffer {
 void test(int k, ggml_type type) {
     std::mt19937 rng(k);
     const size_t bytes = rows * ggml_row_size(type, k);
-    Buffer<unsigned char> weights(2 * bytes), quant(3 * verify_max * k);
+    Buffer<unsigned char> weights(2 * bytes), quant(verify_max * k / 32 * 36);
     std::vector<float> w(2 * rows * k);
     std::normal_distribution<float> dist(0, 1 / std::sqrt(float(k)));
     for (float &v : w) v = dist(rng);
@@ -55,20 +57,25 @@ void test(int k, ggml_type type) {
             (r < rows ? g : u)[t * rows + r % rows] = float(sum);
         }
     }
-    Buffer<float> y(verify_max * (rows + 17));
-    const bool swiglu = k == 2560 && type == GGML_TYPE_Q4_K;
-    for (int mode = 0; mode < (swiglu ? 3 : 2); ++mode) {
-        const bool fused = mode == 2, add = mode == 1;
-        const int stride = fused ? rows : rows + 17;
+    Buffer<float> y(verify_max * (rows + 17)), single(verify_max * (rows + 17)), tmp(verify_max * rows);
+    for (int mode = 0; mode < (k == 2560 ? 3 : 2); ++mode) {
+        const bool swiglu = mode == 2, add = mode == 1;
+        const int stride = swiglu ? rows : rows + 17;
         constexpr float initial = 0.375f;
+        auto project = [&](const float *input, float *output, int n) {
+            p.prepare(input, k, n);
+            if (swiglu)
+                p.ffn(gate, up, output, tmp.p, n);
+            else
+                p.run(gate, output, n, add, stride);
+        };
+        std::fill_n(single.p, verify_max * stride, initial);
+        for (int t = 0; t < verify_max; ++t) project(x.p + t * k, single.p + t * stride, 1);
+        check(cudaDeviceSynchronize());
         float max_error = 0;
         for (int n = 1; n <= verify_max; ++n) {
             std::fill_n(y.p, verify_max * stride, initial);
-            p.prepare(x.p, k, n);
-            if (fused)
-                p.ffn(gate, up, y.p, nullptr, n);
-            else
-                p.run(gate, y.p, n, add, stride);
+            project(x.p, y.p, n);
             check(cudaGetLastError());
             check(cudaDeviceSynchronize());
             for (int t = 0; t < verify_max; ++t) {
@@ -78,11 +85,17 @@ void test(int k, ggml_type type) {
                     float expected = initial;
                     if (written) {
                         const float v = g[i];
-                        expected = fused ? v / (1 + std::exp(-v)) * u[i] : v + (add ? initial : 0);
+                        expected = swiglu ? v / (1 + std::exp(-v)) * u[i] : v + (add ? initial : 0);
                     }
                     const float actual = y.p[t * stride + r];
+                    const float decoded = written ? single.p[t * stride + r] : initial;
+                    if (std::bit_cast<uint32_t>(actual) != std::bit_cast<uint32_t>(decoded)) {
+                        std::fprintf(stderr, "%s k=%d mode=%d n=%d t=%d row=%d batch=%a single=%a\n",
+                                     ggml_type_name(type), k, mode, n, t, r, actual, decoded);
+                        std::exit(1);
+                    }
                     const float err = std::abs(actual - expected);
-                    // The packed path groups partial sums differently.
+                    // The independent CPU oracle accumulates in double precision.
                     if (!(err <= (written ? 1e-5f * (1 + std::abs(expected)) : 0.f))) {
                         std::fprintf(stderr, "k=%d mode=%d n=%d t=%d row=%d got %.9g expected %.9g\n", k, mode, n,
                                      t, r, actual, expected);
@@ -93,9 +106,9 @@ void test(int k, ggml_type type) {
             }
         }
         std::printf("%s k=%d %s n=1..8 max abs error %.3g\n", ggml_type_name(type), k,
-                    fused ? "SwiGLU"
-                    : add ? "residual"
-                          : "GEMV",
+                    swiglu ? "SwiGLU"
+                    : add  ? "residual"
+                           : "GEMV",
                     max_error);
     }
 }
@@ -123,7 +136,7 @@ void test_norm(int width) {
 void test_norm_prepare() {
     constexpr int width = 2560, batch = verify_max + 1;
     Buffer<float> x(batch * width), scale(width), norm(batch * width);
-    Buffer<unsigned char> expected(3 * batch * width), actual(3 * batch * width);
+    Buffer<unsigned char> expected(2 * batch * width), actual(2 * batch * width);
     Projection p{};
     std::mt19937 rng(35);
     std::normal_distribution<float> dist;
@@ -131,19 +144,21 @@ void test_norm_prepare() {
         for (int i = 0; i < width; ++i) scale.p[i] = dist(rng);
         for (int i = 0; i < batch * width; ++i) x.p[i] = iter ? dist(rng) : 0.f;
         std::fill_n(x.p, 32, 0.f);
-        for (int n : {1, 3, verify_max, batch}) {
-            // Each Q8_1 block has two half values and 32 signed bytes.
-            // Short batches also store Q4_K packets. Longer ones use FP16.
-            int bytes = n * width * 2;
-            if (n <= verify_max) {
-                bytes = n * width / 32 * 36;
-                if (n > 1) bytes += n * (width + width / 2);
-            }
+        for (int n = 1; n <= batch; ++n) {
+            constexpr int q8_bytes = width / 32 * 36;
+            const int bytes = n * (n <= verify_max ? q8_bytes : width * 2);
             std::fill_n(expected.p, bytes, 0x5a);
             std::fill_n(actual.p, bytes, 0xa5);
-            p.quant = expected.p;
             rms(x.p, scale.p, norm.p, n, width, p.stream);
-            p.prepare(norm.p, width, n);
+            if (n <= verify_max) {
+                for (int t = 0; t < n; ++t) {
+                    p.quant = expected.p + t * q8_bytes;
+                    p.prepare(norm.p + t * width, width, 1);
+                }
+            } else {
+                p.quant = expected.p;
+                p.prepare(norm.p, width, n);
+            }
             p.quant = actual.p;
             p.norm_prepare(x.p, scale.p, n <= verify_max ? nullptr : norm.p, n);
             check(cudaDeviceSynchronize());
@@ -170,6 +185,7 @@ int main() {
     test(2560, GGML_TYPE_Q4_K);
     test(4096, GGML_TYPE_Q4_K);
     test(9728, GGML_TYPE_Q4_K);
+    test(2560, GGML_TYPE_Q5_K);
     test(2560, GGML_TYPE_Q6_K);
     test(9728, GGML_TYPE_Q6_K);
     test_norm(2560);
