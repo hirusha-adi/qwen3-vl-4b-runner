@@ -2,6 +2,19 @@
 
 The [benchmark report](performance.md) covers end-user workloads. The [CSV](measurements.csv) contains individual trials. These tests ran on the same shared RTX 5060. Rates are median decode tokens per second unless labeled prefill. Small differences can disappear with changes in GPU load.
 
+## Persistent worker checks
+
+The [worker tests](../tests/stdio.py) exercise one live model through a pipe. These checks cover correctness and isolation. The decode rates in the benchmark report were measured separately with the one-shot CLI.
+
+| Combination | Observed result |
+|---|---|
+| Greedy text, newspaper, landscape, same newspaper, same text | The headline and visual token count repeated. The two text replies matched the standalone CLI byte for byte in both ordinary and fast runs. |
+| Image plus integer enum | The worker classified the landscape correctly and returned a single JSON object. |
+| Schema plus conflicting prompt at temperature 0.65 | The prompt requested a code fence, an extra key and out-of-range values. The response parsed and met the declared constraints. A one-token limit returned an empty string with `length`. |
+| Seeded sampling with and without `--fast` | The tested structured reply and the story at temperature 0.8 matched across modes. Changing the story seed changed the answer. |
+| Invalid JSON, unreadable image, invalid bounds and cancellation | Each failed request returned its own status and the worker remained usable. A separate default-settings check cancelled projector loading, then read the newspaper successfully. |
+| Shared desktop GPU with limited free memory | The persistent worker used the CPU projector. The one-shot CLI can release the projector before loading the decoder. GPU-resident projector reuse still needs a live test with enough free VRAM. |
+
 ## From history lookup to adaptive prediction
 
 The goal was to improve open-ended writing and original code while preserving every greedy output byte from `7f8d5f9`. Three lines of work ran in parallel, covering attention and packing, projection kernels and proposal quality. Timed GPU jobs ran one at a time. These are local experiments on a desktop GPU. [Final results](performance.md) include stricter checks on ordinary output. The [CSV](measurements.csv) retains the screens and the slower trials.

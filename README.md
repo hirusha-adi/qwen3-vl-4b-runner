@@ -33,6 +33,22 @@ printf 'The capital of France is' | ./build/bin/qvl --raw -n 8
 
 The default is a single user message using the Instruct chat template. `--raw` completes plain text. Generated text goes to stdout and diagnostics go to stderr. See `./build/bin/qvl --help` for all options.
 
+## Repeated requests from Python
+
+Use `./build/bin/qvl --stdio --fast` to keep the model loaded across independent text and image requests. The [Python client](tools/qvl_worker.py) starts the process for you and uses only the standard library. With the helper and [vision projector](#image-prompts) installed, run this from the repository root with your own `photo.jpg`.
+
+```python
+from tools.qvl_worker import Worker
+
+with Worker("--fast") as worker:
+    story = worker.generate("story", "Write a short sea story.", temperature=0.75, seed=42)
+    photo = worker.generate("photo", "Describe the scene.", image="photo.jpg")
+    for reply in (story, photo):
+        print(reply["id"], reply["finish_reason"], reply["error"] or reply["text"])
+```
+
+Omit `--fast` to run without the helper. Each request starts with an empty conversation and KV history. The default temperature is zero. See the [JSON Lines protocol](docs/stdio.md) for constrained JSON, token counts, timings, cancellation and error handling.
+
 ## Download
 
 Use the Hugging Face CLI to download only the text model, about 2.5 GB. The weights and projector stay in the ignored `models/` directory.
@@ -79,14 +95,14 @@ python3 tests/vision.py
 python3 tests/workloads.py --task headline --repeats 5
 ```
 
-The default projector path is `models/mmproj-F16.gguf`. Override it with `--mmproj PATH`. The runner encodes the image with llama.cpp’s libmtmd and frees the projector before loading the decoder. The `image_encode` time includes projector setup. It is part of `load` and excluded from prefill and decode rates. Benchmark repetitions reuse the encoded image.
+The default projector path is `models/mmproj-F16.gguf`. Override it with `--mmproj PATH`. The one-shot CLI encodes the image with llama.cpp’s libmtmd and frees the projector before loading the decoder. The `image_encode` time includes projector setup. It is part of `load` and excluded from prefill and decode rates. Benchmark repetitions reuse the encoded image. The worker loads the projector on the first image and reuses it on the GPU when memory permits or on the CPU otherwise.
 
 ## Memory and performance
 
 Qwen3-VL-4B-Instruct has 4.02 billion parameters in the language GGUF. Its 36 full-attention layers have 32 query heads and eight key/value heads. The image path adds three stages of DeepStack features from the F16 projector. The vocabulary projection shares weights with the input embedding table. The runner keeps a copy in RAM to dequantize just the selected input rows, and places the output projection on the GPU when space permits.
 
 - `--fast` uses about 221 MiB of GPU memory for the helper’s matrices, plus a separate 4 KiB per token and temporary buffers. It targets 320 MiB of free VRAM. Ordinary mode targets 640 MiB. Use `--reserve N` or `--vram-headroom N` to set either target. When weights spill to RAM, qvl stages vocabulary rows on the GPU to keep the output arithmetic consistent. It exits if it cannot reclaim enough VRAM for the reserve.
-- The context fits the input and requested output automatically. `--ctx` sets a fixed capacity up to 262,144. Long prompts can move entire cache layers to host RAM and reduce throughput. The cache precision stays at FP16. `--kv 16` is accepted for compatibility.
+- The one-shot CLI fits the context to the input and requested output automatically. The worker defaults to 2,048 tokens. `--ctx` sets a fixed capacity up to 262,144. Long prompts can move entire cache layers to host RAM and reduce throughput. The cache precision stays at FP16. `--kv 16` is accepted for compatibility.
 - `--draft 7` verifies up to seven proposed tokens per step. This helps most with repeated formatting and code edits. It is off by default. A mismatch retains only the verified prefix.
 
 | Context capacity | FP16 cache across 36 layers |
@@ -102,6 +118,8 @@ These figures exclude weights, workspace and the image encoder. The maximum cont
 
 ```sh
 python3 tests/integration.py
+python3 tests/stdio.py
+python3 tests/stdio.py --fast
 python3 tests/long_context.py
 python3 tests/workloads.py --repeats 5
 python3 tests/workloads.py --fast --repeats 3
@@ -116,7 +134,7 @@ cmake --build build --target qvl-llama-bench
 python3 tools/benchmark.py --fast --kv 16 --repeats 5
 ```
 
-The two `--fast` test commands require the helper. The workload test also needs the image projector. Omit `--fast` to run the original comparisons. The CUDA tests exercise attention and packed projections. The integration test checks the Instruct template, raw token IDs, a repeated continuation and draft rejection. It also compares logits when `qvl-ref` is available. The long test asks for one fact embedded in a large archive. These are smoke tests. Retrieval at the maximum context has not been evaluated.
+The `--fast` commands require the helper. The workload and worker tests also need the image projector. Use `tests/stdio.py --skip-vision` for text-only worker checks. The CUDA tests exercise attention and packed projections. The integration test checks the Instruct template, raw token IDs, a repeated continuation and draft rejection. It also compares logits when `qvl-ref` is available. The long test asks for one fact embedded in a large archive. These are smoke tests. Retrieval at the maximum context has not been evaluated.
 
 For manual comparisons, save prompt IDs and FP32 logits with `--ids` and `--logits`. Pass the IDs to qvl-ref and compare both rows with `python3 tools/compare.py reference.f32 actual.f32`.
 
