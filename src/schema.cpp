@@ -68,6 +68,10 @@ struct Range {
     Range(const Json &field, bool integer) {
         auto a = field.contains("minimum") ? decimal(field.at("minimum")) : -limit;
         auto b = field.contains("maximum") ? decimal(field.at("maximum")) : limit - scale;
+        // Tighten by the smallest representable decimal before rounding to
+        // integers. This also handles negative and fractional endpoints.
+        if (field.contains("exclusiveMinimum")) a = std::max(a, decimal(field.at("exclusiveMinimum")) + 1);
+        if (field.contains("exclusiveMaximum")) b = std::min(b, decimal(field.at("exclusiveMaximum")) - 1);
         if (integer) {
             a = a / scale + (a % scale > 0);
             b = b / scale - (b % scale < 0);
@@ -155,7 +159,8 @@ Field compile_field(const std::string &name, const Json &item) {
         if (!nullable_branch || !spec) invalid("anyOf must pair one scalar with null");
     }
     const Json &field = *spec;
-    keywords(field, {"type", "minimum", "maximum", "minLength", "maxLength", "enum"});
+    keywords(field, {"type", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "minLength",
+                     "maxLength", "enum"});
     std::string type;
     if (field.contains("type")) {
         const auto &t = field.at("type");
@@ -182,7 +187,8 @@ Field compile_field(const std::string &name, const Json &item) {
     f.string = type == "string";
     if (!f.numeric && !f.string && type != "boolean" && type != "null")
         invalid("unsupported or missing type for " + name);
-    if (field.contains("minimum") || field.contains("maximum")) {
+    if (field.contains("minimum") || field.contains("maximum") || field.contains("exclusiveMinimum") ||
+        field.contains("exclusiveMaximum")) {
         if (!f.numeric) invalid("numeric bounds require a numeric type");
     }
     if (f.numeric) f.range = Range(field, type == "integer");

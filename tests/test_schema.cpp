@@ -110,6 +110,17 @@ void numbers() {
     const auto tiny = one(Json::parse(R"({"type":"number","minimum":1e-8,"maximum":1e-7})"));
     valid(tiny, R"({"x":0.00000001})");
     rejected(tiny, R"({"x":0.000000001)");
+    const auto open = one(Json::parse(R"({"type":"integer","exclusiveMinimum":-3,"exclusiveMaximum":2})"));
+    valid(open, R"({"x":-2})");
+    valid(open, R"({"x":1})");
+    rejected(open, R"({"x":-3})");
+    rejected(open, R"({"x":2})");
+    const auto interval =
+        one(Json::parse(R"({"type":"number","exclusiveMinimum":0.25,"exclusiveMaximum":0.26})"));
+    valid(interval, R"({"x":0.255})");
+    rejected(interval, R"({"x":0.25})");
+    rejected(interval, R"({"x":0.26})");
+    invalid(R"({"type":"object","properties":{"x":{"type":"integer","minimum":1,"exclusiveMaximum":1}}})");
 }
 
 void strings() {
