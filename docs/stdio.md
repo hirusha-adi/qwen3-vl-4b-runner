@@ -118,6 +118,10 @@ with Worker() as worker:
     print(worker.generate("next", "What is 6 times 7?")["text"])
 ```
 
+## Measuring throughput
+
+Run `python3 tools/benchmark_worker.py --only worker --repeats 3 > /tmp/qvl.csv` and then `python3 tools/benchmark_worker.py --report /tmp/qvl.csv`. This requires the model, helper and image projector. See [measured speeds and methodology](worker-performance.md) for the CLI comparison, the impact of available GPU memory and examples with a smaller context.
+
 ## Checks
 
 ```sh

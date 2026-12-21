@@ -49,6 +49,8 @@ with Worker("--fast") as worker:
 
 Omit `--fast` to run without the helper. Each request starts with an empty conversation and KV history. The default temperature is zero. See the [JSON Lines protocol](docs/stdio.md) for constrained JSON, token counts, timings, cancellation and error handling.
 
+On the shared RTX 5060, the warm worker returned complete answers **2.77× to 5.30× faster** than starting the CLI for each tested request. With `--fast -c 1024`, constrained text JSON took 198 ms and image JSON took 3.24 s. The projector ran on the CPU. At the default 2,048-token context, the fast worker moved some weights into system RAM and ordinary mode was faster on prose. See the [worker benchmarks](docs/worker-performance.md) for sampling rates, memory use and reproduction commands.
+
 ## Download
 
 Use the Hugging Face CLI to download only the text model, about 2.5 GB. The weights and projector stay in the ignored `models/` directory.

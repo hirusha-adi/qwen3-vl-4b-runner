@@ -4,7 +4,7 @@ The [benchmark report](performance.md) covers end-user workloads. The [CSV](meas
 
 ## Persistent worker checks
 
-The [worker tests](../tests/stdio.py) exercise one live model through a pipe. These checks cover correctness and isolation. The decode rates in the benchmark report were measured separately with the one-shot CLI.
+The [worker tests](../tests/stdio.py) exercise one live model through a pipe. These checks cover correctness and isolation. The [worker benchmarks](worker-performance.md) measure the same protocol from Python. The 2,048-token fast worker initially placed 190.1 MiB of decoder weights in system RAM. A separate 1,024-token run fit the decoder on the GPU and improved the median prose speed from 114.88 to 175.63 tokens/s. Output bytes matched across both runs. Desktop memory availability varied.
 
 | Combination | Observed result |
 |---|---|

@@ -2,6 +2,8 @@
 
 Measured on 21 December 2026 on a shared 8 GB GeForce RTX 5060 (SM 120, 145 W limit), Ryzen 7 5700X, Linux and CUDA 13.5. About 4 GiB of VRAM was free before most runs. GPU clocks and desktop activity varied. The [per-run CSV](measurements.csv) includes the comparison runs, parameter sweeps and experimental kernels. The five Ollama responses appear under two timing conventions. Blank cells indicate metrics the harness did not collect. All rates below are tokens per second. Tables use medians unless marked otherwise.
 
+The [Python worker benchmarks](worker-performance.md) cover process reuse, text and image latency, constrained JSON, creative sampling, cancellation and memory pressure. They include [per-request results](worker-measurements.csv) for 1,024- and 2,048-token contexts. The one-shot CLI comparisons below use their own timing conventions.
+
 ## Adaptive generation on the original model
 
 **All six median decode rates exceeded 180 tokens/s.** The slowest median was 189.93 on an explanation of how the ocean affects inland weather. Of the 18 accelerated trials, 17 exceeded 180. One rename run slowed down during both prefill and decode. That run is included. The test did not log its weight placement, so the exact cause is unknown.
