@@ -1,33 +1,20 @@
-#include "engine.h"
-#include "tokenizer.h"
-#include "vision.h"
+#include "generation.h"
+#include "worker.h"
 
 #include <algorithm>
 #include <charconv>
-#include <chrono>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
-#include <unordered_map>
 
 namespace {
-using Clock = std::chrono::steady_clock;
-using Tokens = std::vector<int>;
-double elapsed(Clock::time_point start) { return std::chrono::duration<double>(Clock::now() - start).count(); }
-
-struct Options {
-    qvl::Config cfg;
-    std::string model = "models/Qwen3-VL-4B-Instruct-Q4_K_M.gguf";
-    std::string prompt, file, ids, logits, image;
-    std::string projector = "models/mmproj-F16.gguf";
-    int count = 128, repeats = 1, depth = 0;
-    bool raw = false, bench = false, fixed_batch = false, explicit_context = false;
-};
+using namespace qvl;
 
 void usage() {
     std::cout << R"(qvl - Qwen3-VL-4B-Instruct text and image inference on CUDA
+  --stdio             persistent JSON Lines worker (default context 2048)
   -m, --model PATH    default models/Qwen3-VL-4B-Instruct-Q4_K_M.gguf
   --image PATH        attach one image before the user message
   --mmproj PATH       vision projector (default models/mmproj-F16.gguf)
@@ -67,7 +54,9 @@ Options parse(int argc, char **argv) {
                 throw std::runtime_error("Invalid " + opt + " value");
             return x;
         };
-        if (opt == "--model" || opt == "-m")
+        if (opt == "--stdio")
+            o.stdio = true;
+        else if (opt == "--model" || opt == "-m")
             o.model = next();
         else if (opt == "--compact")
             throw std::runtime_error("--compact was lossy. Use the original GGUF instead.");
@@ -134,6 +123,15 @@ Options parse(int argc, char **argv) {
         if (explicit_draft) throw std::runtime_error("--eagle requires at least one proposal");
         o.cfg.draft = 2;
     }
+    if (o.stdio) {
+        if (o.raw || o.bench || o.depth || !o.ids.empty() || !o.logits.empty() || !o.prompt.empty() ||
+            !o.file.empty() || !o.image.empty())
+            throw std::runtime_error("--stdio accepts prompts and images only through JSON Lines");
+        if (!o.explicit_context) o.cfg.context = 2048;
+        if (!o.fixed_batch) o.cfg.batch = 512;
+        o.cfg.image = true; // Allocate image scratch once, even if the first request is text.
+        return o;
+    }
     o.cfg.image = !o.image.empty();
     if (o.cfg.image && (o.raw || o.depth || !o.ids.empty()))
         throw std::runtime_error("--raw, --depth and --ids require a text-only prompt");
@@ -149,140 +147,11 @@ Options parse(int argc, char **argv) {
     return o;
 }
 
-Tokens tokenize(const Options &o, const qvl::Tokenizer &tok) {
-    if (o.raw) return tok.encode(o.prompt);
-    auto ids = tok.encode(o.cfg.image ? "<|vision_end|>" : "<|im_start|>user");
-    // The separator and leading user whitespace can share a BPE token.
-    auto content = tok.encode(o.cfg.image ? o.prompt : "\n" + o.prompt, false);
-    auto end = tok.encode("<|im_end|>\n<|im_start|>assistant\n");
-    ids.insert(ids.end(), content.begin(), content.end());
-    ids.insert(ids.end(), end.begin(), end.end());
-    return ids;
-}
-
-// History is append-only. A bigram index proposes an earlier continuation,
-// and an exact suffix check selects among the most recent occurrences.
-struct Lookup {
-    const Tokens &history;
-    std::unordered_multimap<uint64_t, int> hits;
-    static constexpr int suffix = 2;
-    int indexed = suffix;
-    uint64_t hash(int end) const {
-        uint64_t key = 0;
-        for (int i = end - suffix; i < end; i++) key = key * 1000003 + history[i];
-        return key;
-    }
-    Tokens propose(int limit) {
-        int end = int(history.size());
-        if (end < 6 || limit <= 0) return {};
-        while (indexed < end) {
-            hits.emplace(hash(indexed), indexed);
-            ++indexed;
-        }
-        auto [it, stop] = hits.equal_range(hash(end));
-        int best = 0, from = 0, tried = 0;
-        for (; it != stop && tried++ < 16; ++it) {
-            int j = it->second, len = 0;
-            while (len < j && len < 64 && history[end - 1 - len] == history[j - 1 - len]) ++len;
-            if (len >= suffix && len > best) {
-                best = len;
-                from = j;
-            }
-        }
-        if (!best) return {};
-        // A short match often predicts just punctuation. Verify one token
-        // for those hits and widen the window on longer runs.
-        if (best < 4)
-            limit = 1;
-        else if (best < 6)
-            limit = std::min(3, limit);
-        Tokens out;
-        for (int i = 0; i < limit; i++) out.push_back(history[from + i % (end - from)]);
-        return out;
-    }
-};
-
-void run(qvl::Engine &engine, const qvl::Tokenizer &tok, const Options &o, const Tokens &prompt,
-         const Tokens &prefix, const qvl::Image &image, int rep) {
-    engine.reset();
-    Tokens history = prompt;
-    Lookup lookup{history, {}};
-    auto start = Clock::now();
-    Tokens result;
-    if (o.cfg.image) {
-        for (size_t i = 0; i < prefix.size(); i += o.cfg.batch)
-            engine.consume(std::span(prefix).subspan(i, std::min<size_t>(o.cfg.batch, prefix.size() - i)), false);
-        engine.consume_image(image);
-    }
-    for (size_t i = 0; i < prompt.size(); i += o.cfg.batch) {
-        size_t n = std::min<size_t>(o.cfg.batch, prompt.size() - i);
-        result = engine.consume(std::span(prompt).subspan(i, n), i + n == prompt.size());
-    }
-    double pp = elapsed(start);
-    const int prompt_size = engine.position();
-    if (rep == 0 && !o.logits.empty()) engine.write_logits(o.logits);
-    int emitted = 0, proposed = 0, accepted = 0, steps = 0, cooldown = 0;
-    int forks = 0, promoted = 0;
-    auto emit = [&](int id) {
-        if (!o.bench && tok.eog(id)) return false;
-        if (!o.bench) std::cout << tok.piece(id) << std::flush;
-        history.push_back(id);
-        return ++emitted < o.count;
-    };
-    bool more = emit(result[0]);
-    start = Clock::now();
-    while (more) {
-        int anchor = history.back();
-        Tokens draft;
-        const int limit = std::min(o.cfg.draft, o.count - emitted - 1);
-        bool sibling = false;
-        if (!cooldown && (o.cfg.eagle.empty() || (o.cfg.fast && limit >= 4))) draft = lookup.propose(limit);
-        if (!o.cfg.eagle.empty() && limit && draft.size() < 4) {
-            if (cooldown) --cooldown;
-            draft = engine.propose(anchor, limit, sibling);
-        }
-        ++steps;
-        if (draft.empty()) {
-            if (cooldown) --cooldown;
-            more = emit(engine.consume({&anchor, 1}, true)[0]);
-            continue;
-        }
-        Tokens input{anchor};
-        input.insert(input.end(), draft.begin(), draft.end());
-        auto next = engine.consume(input, true, true, sibling);
-        // The last two proposals in a fork compete for the same position.
-        // Only one can belong to the verified prefix.
-        const int depth = int(draft.size()) - int(sibling);
-        int good = 0;
-        while (good < depth && next[good] == draft[good]) ++good;
-        const bool alternate = sibling && good == depth - 1 && next[good] == draft.back();
-        if (sibling) ++forks;
-        if (alternate) {
-            ++promoted;
-            ++good;
-            next[good] = next.back();
-        }
-        accepted += good;
-        proposed += draft.size();
-        if (good < int(draft.size())) {
-            engine.keep_verified(good + 1, alternate); // anchor and accepted proposals
-            if (good == 0) cooldown = 2;
-        }
-        for (int j = 0; j <= good && more; j++) more = emit(next[j]);
-    }
-    double tg = elapsed(start);
-    if (!o.bench) std::cout << '\n' << std::flush;
-    int generated = std::max(0, emitted - 1);
-    std::fprintf(stderr,
-                 "run=%d prompt=%d prefill=%.1f tok/s ttft=%.2f ms generated=%d decode=%.2f tok/s steps=%d "
-                 "accepted=%d/%d alternates=%d/%d\n",
-                 rep + 1, prompt_size, prompt_size / pp, 1000 * pp, generated, tg > 0 ? generated / tg : 0.0, steps,
-                 accepted, proposed, promoted, forks);
-}
 } // namespace
 
 int main(int argc, char **argv) try {
     auto o = parse(argc, argv);
+    if (o.stdio) return qvl::worker(o);
     auto start = Clock::now();
     qvl::Tokenizer tok(o.model);
     auto prompt = tokenize(o, tok);
@@ -323,7 +192,10 @@ int main(int argc, char **argv) try {
         if (o.cfg.batch > 8 && prompt.size() > 1)
             engine.consume(std::span(prompt).first(std::min<size_t>(o.cfg.batch, prompt.size() - 1)), false);
     }
-    for (int r = 0; r < o.repeats; r++) run(engine, tok, o, prompt, prefix, image, r);
+    for (int r = 0; r < o.repeats; r++) {
+        Generation output;
+        generate(engine, tok, o, prompt, prefix, image, r, output);
+    }
     return 0;
 } catch (const std::exception &e) {
     std::fprintf(stderr, "qvl: %s\n", e.what());

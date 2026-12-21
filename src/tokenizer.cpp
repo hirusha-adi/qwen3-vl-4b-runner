@@ -212,7 +212,7 @@ std::vector<int> Tokenizer::encode(const std::string &text, bool special) const 
     return out;
 }
 
-std::string Tokenizer::piece(int id) const { return impl->pieces.at(id); }
+std::string_view Tokenizer::piece(int id) const { return impl->pieces.at(id); }
 bool Tokenizer::eog(int id) const {
     return std::find(impl->stops.begin(), impl->stops.end(), id) != impl->stops.end();
 }

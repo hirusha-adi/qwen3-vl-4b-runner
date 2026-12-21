@@ -174,7 +174,7 @@ struct Engine::Impl {
     std::unique_ptr<Eagle> eagle;
     Resources res;
     cudaStream_t s = res.stream;
-    int pos = 0, saved = -1;
+    int pos = 0, saved = -1, output_rows = 0;
     bool forked = false;
     int rope_offset = 0, graph_offset = 0;
     int *image_pos = nullptr;
@@ -467,6 +467,8 @@ struct Engine::Impl {
     void reset() {
         if (eagle) eagle->reset();
         next_check = 0;
+        output_rows = 0;
+        forked = false;
         pos = 0;
         rope_offset = 0;
         saved = -1;
@@ -548,7 +550,9 @@ struct Engine::Impl {
         }
         check(cudaGetLastError());
     }
-    void consume_image(const Image &image) {
+    void consume_image(const Image &image, int batch, const std::atomic_bool *cancelled) {
+        output_rows = 0;
+        if (batch < 1 || batch > cfg.batch) throw std::invalid_argument("Invalid image batch size");
         const size_t rows = image.positions.size() / 3;
         if (!cfg.image || !rows || rows * 3 != image.positions.size() || rows > size_t(cfg.context - pos) ||
             image.span < 1 || size_t(image.span) > rows || image.embeddings.size() != rows * 4 * hidden)
@@ -558,9 +562,10 @@ struct Engine::Impl {
         auto coords = image.positions;
         for (auto &coord : coords) coord += pos + rope_offset;
         constexpr size_t stride = hidden * sizeof(float);
-        for (int first = 0; first < int(rows); first += cfg.batch) {
+        for (int first = 0; first < int(rows); first += batch) {
+            if (cancelled && cancelled->load()) throw std::runtime_error("Cancelled");
             rebalance();
-            const int n = std::min(cfg.batch, int(rows) - first);
+            const int n = std::min(batch, int(rows) - first);
             check(cudaMemcpyAsync(dev_pos, &pos, sizeof(pos), cudaMemcpyHostToDevice, s));
             check(cudaMemcpyAsync(image_pos, coords.data() + 3 * first, n * 3 * sizeof(int), cudaMemcpyHostToDevice,
                                   s));
@@ -621,6 +626,7 @@ struct Engine::Impl {
         if (outputs) check(cudaMemcpyAsync(ids_cpu, dev_ids, outputs * 4, cudaMemcpyDeviceToHost, s));
         check(cudaStreamSynchronize(s));
         pos += n;
+        output_rows = outputs;
         return {ids_cpu, ids_cpu + outputs};
     }
 };
@@ -632,7 +638,9 @@ int Engine::position() const { return impl->pos; }
 std::vector<int> Engine::consume(std::span<const int> tokens, bool project, bool verify, bool sibling) {
     return impl->consume(tokens, project, verify, sibling);
 }
-void Engine::consume_image(const Image &image) { impl->consume_image(image); }
+void Engine::consume_image(const Image &image, int batch, const std::atomic_bool *cancelled) {
+    impl->consume_image(image, batch, cancelled);
+}
 std::vector<int> Engine::propose(int anchor, int count, bool &sibling) {
     sibling = false;
     if (!impl->eagle || impl->pos <= 0 || count < 0 || count > impl->cfg.draft ||
@@ -674,9 +682,15 @@ void Engine::keep_verified(int count, bool alternate) {
     impl->pos = impl->saved + count;
     impl->saved = -1;
 }
+void Engine::read_logits(int row, std::vector<float> &values) const {
+    if (row < 0 || row >= impl->output_rows) throw std::logic_error("Invalid logit row");
+    values.resize(vocab_size);
+    check(cudaMemcpy(values.data(), impl->logits + row * vocab_size, values.size() * sizeof(float),
+                     cudaMemcpyDeviceToHost));
+}
 void Engine::write_logits(const std::string &path) {
-    std::vector<float> values(vocab_size);
-    check(cudaMemcpy(values.data(), impl->logits, values.size() * 4, cudaMemcpyDeviceToHost));
+    std::vector<float> values;
+    read_logits(0, values);
     auto *f = std::fopen(path.c_str(), "wbx");
     if (!f) throw std::runtime_error("Cannot create logits file (already exists?)");
     const auto written = std::fwrite(values.data(), sizeof(float), values.size(), f);

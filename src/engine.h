@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -30,9 +31,11 @@ class Engine {
     // Process a chunk. A verify chunk returns the greedy next IDs for all
     // inputs. Ordinary prefill can skip the expensive vocabulary projection.
     std::vector<int> consume(std::span<const int> tokens, bool project, bool verify = false, bool sibling = false);
-    void consume_image(const Image &image);
+    void consume_image(const Image &image, int batch, const std::atomic_bool *cancelled = nullptr);
     void keep_verified(int count, bool alternate = false);
     std::vector<int> propose(int anchor, int count, bool &sibling);
+    // Read one output row from the last target call, including a verified branch.
+    void read_logits(int row, std::vector<float> &values) const;
     void write_logits(const std::string &path);
     int position() const;
 };
