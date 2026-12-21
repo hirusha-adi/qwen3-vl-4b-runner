@@ -29,7 +29,6 @@ struct Options {
 void usage() {
     std::cout << R"(qvl - Qwen3-VL-4B-Instruct text and image inference on CUDA
   -m, --model PATH    default models/Qwen3-VL-4B-Instruct-Q4_K_M.gguf
-  --compact           use the lossy models/qwen3-vl-4b-compact.gguf copy
   --image PATH        attach one image before the user message
   --mmproj PATH       vision projector (default models/mmproj-F16.gguf)
   -p, --prompt TEXT   user message (otherwise read stdin)
@@ -37,12 +36,11 @@ void usage() {
   -n, --tokens N      max output tokens (default 128)
   --raw               complete text without the Qwen chat template
   -c, --ctx N         context capacity (default 4096, auto-grow for long inputs)
-  --kv 4|8|16         symmetric INT4, INT8 or FP16 cache (default 4)
+  --kv 16             FP16 key and value cache (always enabled)
   --batch N           prompt chunk size 1..512 (default adaptive)
   --reserve N         keep N MiB available for other apps (default 640)
   --vram-headroom N   alias for --reserve
   --draft N           verify up to N matched suffix tokens (0..7, default 0)
-  --gpu-head          compute all output rows on GPU even during offload
   --no-graph          submit decode kernels individually
   --bench N           repeat after warm-up, measure fixed length, suppress output
   --depth N           cycle prompt to exactly N input tokens for benchmarking
@@ -69,7 +67,7 @@ Options parse(int argc, char **argv) {
         if (opt == "--model" || opt == "-m")
             o.model = next();
         else if (opt == "--compact")
-            o.model = "models/qwen3-vl-4b-compact.gguf";
+            throw std::runtime_error("--compact was lossy. Use the original GGUF instead.");
         else if (opt == "--image") {
             if (!o.image.empty()) throw std::runtime_error("Only one image is supported");
             o.image = next();
@@ -82,7 +80,7 @@ Options parse(int argc, char **argv) {
         else if (opt == "--raw")
             o.raw = true;
         else if (opt == "--gpu-head")
-            o.cfg.cpu_head = false;
+            continue; // Compatibility: the output projection always runs on the GPU.
         else if (opt == "--no-graph")
             o.cfg.graphs = false;
         else if (opt == "--ids")
@@ -106,15 +104,15 @@ Options parse(int argc, char **argv) {
             o.cfg.reserve = number(0, 8192);
         else if (opt == "--draft")
             o.cfg.draft = number(0, 7);
-        else if (opt == "--kv")
-            o.cfg.kv = number(4, 16);
-        else if (opt == "-h" || opt == "--help") {
+        else if (opt == "--kv") {
+            if (number(4, 16) != qvl::Config::kv)
+                throw std::runtime_error("Quantized KV caches change model output. Use --kv 16 or omit --kv.");
+        } else if (opt == "-h" || opt == "--help") {
             usage();
             std::exit(0);
         } else
             throw std::runtime_error("Unknown option " + opt);
     }
-    if (o.cfg.kv != 4 && o.cfg.kv != 8 && o.cfg.kv != 16) throw std::runtime_error("--kv must be 4, 8 or 16");
     o.cfg.image = !o.image.empty();
     if (o.cfg.image && (o.raw || o.depth || !o.ids.empty()))
         throw std::runtime_error("--raw, --depth and --ids require a text-only prompt");
@@ -132,8 +130,9 @@ Options parse(int argc, char **argv) {
 
 Tokens tokenize(const Options &o, const qvl::Tokenizer &tok) {
     if (o.raw) return tok.encode(o.prompt);
-    auto ids = tok.encode(o.cfg.image ? "<|vision_end|>" : "<|im_start|>user\n");
-    auto content = tok.encode(o.prompt, false);
+    auto ids = tok.encode(o.cfg.image ? "<|vision_end|>" : "<|im_start|>user");
+    // The separator and leading user whitespace can share a BPE token.
+    auto content = tok.encode(o.cfg.image ? o.prompt : "\n" + o.prompt, false);
     auto end = tok.encode("<|im_end|>\n<|im_start|>assistant\n");
     ids.insert(ids.end(), content.begin(), content.end());
     ids.insert(ids.end(), end.begin(), end.end());

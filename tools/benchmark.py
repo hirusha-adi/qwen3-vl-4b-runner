@@ -88,7 +88,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "build/bin")
     parser.add_argument("--repeats", type=int, default=3)
-    parser.add_argument("--kv", choices=("4", "8", "16"), default="4", help="qvl and llama.cpp KV bits")
+    parser.add_argument("--kv", choices=("16",), default="16", help="FP16 cache for both engines")
     parser.add_argument("--skip-ollama", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.repeats <= 100:

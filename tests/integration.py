@@ -34,10 +34,18 @@ def test(args, tmp):
         return result.stdout, log
 
     chat_ids = tmp / "chat.ids"
-    generate("-p", "Hello", "-n", "1", "--ids", chat_ids)
+    _, log = generate("-p", "Hello", "-n", "1", "--ids", chat_ids)
+    check(" kv=16 " in log, "Expected FP16 cache by default")
+    for invalid in (["--kv", "4"], ["--kv", "8"], ["--compact"]):
+        run = subprocess.run(cmd + invalid + ["-p", "Hello", "-n", "1"], cwd=ROOT, capture_output=True)
+        check(run.returncode != 0, f"Lossy option still enabled: {invalid}")
     check(list(map(int, chat_ids.read_text().split())) ==
           [151644, 872, 198, 9707, 151645, 198, 151644, 77091, 198], "Unexpected Instruct template")
-    print("PASS single-turn chat template", flush=True)
+    leading = tmp / "leading.ids"
+    generate("-p", "\nHello", "-n", "1", "--ids", leading)
+    check(list(map(int, leading.read_text().split())) ==
+          [151644, 872, 271, 9707, 151645, 198, 151644, 77091, 198], "Unmerged template newline")
+    print("PASS single-turn chat template, leading whitespace and FP16 policy", flush=True)
 
     raw = ["--raw", "-p", LINE * 4 + "The quick brown fox", "-n", "16",
            "--ctx", "256", "--kv", "16", "--batch", "8"]
@@ -57,13 +65,22 @@ def test(args, tmp):
     # An incrementing number interrupts the copied suffix. This exercises
     # partial acceptance, cache truncation and subsequent verification.
     numbered = "".join(f"{i}. {LINE}" for i in range(1, 4)) + "4. The quick brown fox"
-    mixed = ["--raw", "-p", numbered, "-n", "48", "--batch", "8", "--kv", "8"]
+    mixed = ["--raw", "-p", numbered, "-n", "48", "--batch", "8"]
     baseline, _ = generate(*mixed, "--draft", "0")
     drafted, log = generate(*mixed, "--draft", "7")
     counts = re.search(r"accepted=(\d+)/(\d+)", log)
     check(counts and 0 < int(counts[1]) < int(counts[2]), "Expected both accepted and rejected drafts")
     check(baseline == drafted and b"5. The quick brown fox" in drafted, "Incorrect continuation after rollback")
     print("PASS mixed acceptance and rollback", flush=True)
+
+    # The earlier INT4/packet path produced a loop on this prompt. Check full
+    # responses as well as the shorter rollback fixture with the default cache.
+    coding = ["-f", ROOT / "tests/prompts/fibonacci.txt", "-n", "513", "-c", "2048"]
+    plain, _ = generate(*coding)
+    drafted, log = generate(*coding, "--draft", "7")
+    check(plain == drafted, "Drafting changed the coding response")
+    check(re.search(r"accepted=[1-9]", log), "Expected accepted proposals in the coding test")
+    print("PASS 513-token coding response parity", flush=True)
 
     if args.skip_ref or (args.ref is None and not (BIN / "qvl-ref").is_file()):
         print("SKIP llama.cpp reference")

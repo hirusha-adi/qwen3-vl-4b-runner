@@ -1,6 +1,5 @@
 #include "engine.h"
 #include "vision.h"
-#include "cpu_head.h"
 #include "projection.h"
 #include "attention.h"
 #include <ggml-cpp.h>
@@ -40,7 +39,6 @@ size_t available_vram() {
 struct Page {
     Matrix matrix;
     bool host;
-    bool on_cpu = false;
 };
 
 struct Layer {
@@ -149,8 +147,8 @@ struct Reader {
             throw std::runtime_error("Unsupported Qwen3-VL rotary dimension sections");
         require("attention.layer_norm_rms_epsilon", 1e-6f);
         require("n_deepstack_layers", 3);
-        auto i = gguf_find_key(ctx.get(), "qvl.pack.level");
-        if (i >= 0) std::fprintf(stderr, "Using lossy repacked weights\n");
+        if (gguf_find_key(ctx.get(), "qvl.pack.level") >= 0)
+            throw std::runtime_error("Lossy qvl repack rejected. Use the original Unsloth GGUF.");
     }
     ggml_type select(const std::string &name, int rows, int width, bool matrix) {
         auto i = gguf_find_tensor(ctx.get(), name.c_str());
@@ -188,15 +186,13 @@ struct Engine::Impl {
     int next_check = 0;
     void *buffers[2]{};
     float *x, *norm, *a, *b, *c, *mix, *work, *logits;
-    float *emb_cpu, *cpu_logits = nullptr;
-    size_t cpu_bytes = 0;
+    float *emb_cpu;
     int *dev_pos, *dev_ids, *ids_cpu;
     size_t spilled = 0, resident = 0;
 
     Impl(const std::string &path, Config config) : cfg(config) {
         if (cfg.batch < 1 || cfg.batch > 512 || cfg.context < 1 || cfg.context > 262144 || cfg.reserve < 0 ||
-            cfg.draft < 0 || cfg.draft >= verify_max || cfg.batch <= cfg.draft ||
-            (cfg.kv != 4 && cfg.kv != 8 && cfg.kv != 16))
+            cfg.draft < 0 || cfg.draft >= verify_max || cfg.batch <= cfg.draft)
             throw std::invalid_argument("Invalid engine configuration");
         // Leave additional room for lazy CUDA module and graph allocations.
         reserve = (size_t(cfg.reserve) + 64) * MiB;
@@ -215,7 +211,7 @@ struct Engine::Impl {
             mat.tile_bytes = 24 * MiB;
             mat.tile = res.alloc(mat.tile_bytes);
         }
-        mat.quant = res.alloc(std::max(batch * 2, verify_max * 3) * ff);
+        mat.quant = res.alloc(2 * batch * ff);
         auto floats = [this](size_t n) { return (float *)res.alloc(n * 4); };
         if (cfg.image) {
             features = floats(3 * batch * hidden);
@@ -227,7 +223,9 @@ struct Engine::Impl {
         a = floats(batch * ff);
         b = floats(batch * ff);
         c = floats(batch * kv_width);
-        work = floats(attn_work_floats(cfg.context, batch));
+        // Host-backed vocabulary rows also use this buffer, even for tiny contexts.
+        const size_t stage_bytes = 1024 * ggml_row_size(GGML_TYPE_Q6_K, hidden);
+        work = floats(std::max(attn_work_floats(cfg.context, batch), stage_bytes / sizeof(float)));
         logits = floats(vocab_size * rows);
         dev_pos = (int *)res.alloc(4);
         dev_ids = (int *)res.alloc(rows * 257 * 4);
@@ -274,11 +272,7 @@ struct Engine::Impl {
             limit = std::min(limit, free > reserve ? free - reserve : 0);
             deficit = total_weights - limit;
             const size_t base = total_weights - head_size;
-            // About 150 MiB can be hidden behind the compute on a PCIe 4x8
-            // bus. Beyond this, share the remaining work with the host.
             saving = std::min({deficit, 720 * MiB, base, max_streamed});
-            if (cfg.cpu_head && deficit > 224 * MiB)
-                saving = std::min(saving, std::max(150 * MiB, deficit - std::min(deficit, head_size * 3 / 4)));
             arena_size = std::min(limit, base - saving + (deficit ? 2 * alignment + 256 : 0));
             if (!fixed || arena_size < fixed) throw std::runtime_error("No VRAM left for model constants");
             arena = static_cast<char *>(res.try_device(arena_size));
@@ -381,7 +375,6 @@ struct Engine::Impl {
         }
         check(cudaDeviceSynchronize());
         rebalance();
-        assign_head();
         std::fprintf(stderr,
                      "Qwen3-VL-4B weights GPU %.1f MiB, mapped %.1f MiB, CPU embeddings %.1f MiB, KV %.1f MiB "
                      "(%d/%d on GPU), "
@@ -392,27 +385,10 @@ struct Engine::Impl {
         if (spilled) {
             size_t streamed = 0;
             for (auto &layer : layers) streamed += layer.copy_bytes;
-            std::fprintf(stderr, "Offload: prefetch %.1f MiB, CPU %.1f MiB, other transfers %.1f MiB per step.\n",
-                         double(streamed) / MiB, double(cpu_bytes) / MiB,
-                         double(spilled - streamed - cpu_bytes) / MiB);
+            std::fprintf(stderr, "Offload: prefetch %.1f MiB, other transfers %.1f MiB per step.\n",
+                         double(streamed) / MiB, double(spilled - streamed) / MiB);
         }
         reset();
-    }
-    void assign_head() {
-        cpu_bytes = 0;
-        for (auto &page : head) page.on_cpu = false;
-        if (!cfg.cpu_head) return;
-        size_t mapped = 0;
-        for (auto &page : head)
-            if (page.host) mapped += page.matrix.rows * ggml_row_size(page.matrix.type, page.matrix.width);
-        if (mapped < 64 * MiB) return;
-        if (!cpu_logits) cpu_logits = (float *)res.alloc((cfg.draft + 1) * vocab_size * sizeof(float), true);
-        for (auto it = head.rbegin(); it != head.rend(); ++it) {
-            if (!it->host) continue;
-            const size_t bytes = it->matrix.rows * ggml_row_size(it->matrix.type, it->matrix.width);
-            it->on_cpu = (cpu_bytes + bytes / 2 <= mapped * 3 / 5);
-            if (it->on_cpu) cpu_bytes += bytes;
-        }
     }
     // Move output pages only at a synchronized token boundary. Leave a
     // gap between the eviction and restoration thresholds to avoid thrashing.
@@ -446,7 +422,6 @@ struct Engine::Impl {
             changed = true;
         }
         if (changed) {
-            assign_head();
             std::fprintf(stderr, "Updated placement: %.1f MiB of weights offloaded, %.1f MiB free.\n",
                          double(spilled) / MiB, double(available_vram()) / MiB);
         }
@@ -457,10 +432,6 @@ struct Engine::Impl {
         int offset = 0;
         for (const auto &page : head) {
             const Matrix &m = page.matrix;
-            if (page.on_cpu) {
-                offset += m.rows;
-                continue;
-            }
             if (!page.host) {
                 mat.run(m, logits + offset, outputs, false, vocab_size);
             } else {
@@ -476,26 +447,6 @@ struct Engine::Impl {
             }
             offset += m.rows;
         }
-    }
-    void split_head(int outputs) {
-        // Only the final normalized vector crosses to the host. Compute the
-        // resident and staged GPU rows concurrently with native CPU K-quants.
-        check(cudaMemcpyAsync(emb_cpu, norm, outputs * hidden * 4, cudaMemcpyDeviceToHost, s));
-        check(cudaStreamSynchronize(s));
-        mat.prepare(norm, hidden, outputs);
-        project_head(outputs);
-        int offset = 0;
-        for (const auto &page : head) {
-            const Matrix &m = page.matrix;
-            if (page.on_cpu) {
-                cpu_head(m.data, m.type, m.rows, m.width, emb_cpu, outputs, cpu_logits + offset, vocab_size);
-                check(cudaMemcpy2DAsync(logits + offset, 4 * vocab_size, cpu_logits + offset, 4 * vocab_size,
-                                        4 * m.rows, outputs, cudaMemcpyHostToDevice, s));
-            }
-            offset += m.rows;
-        }
-        greedy(logits, dev_ids, outputs, vocab_size, s);
-        check(cudaGetLastError());
     }
     void reset() {
         next_check = 0;
@@ -543,13 +494,10 @@ struct Engine::Impl {
         }
         if (outputs) {
             const auto *last = x + (n - outputs) * hidden;
-            if (cpu_bytes)
-                rms(last, final_norm, norm, outputs, hidden, s);
-            else {
-                mat.norm_prepare(last, final_norm, norm, outputs);
-                project_head(outputs);
-                greedy(logits, dev_ids, outputs, vocab_size, s);
-            }
+            // Offload changes storage only. Always use the same GPU dot products.
+            mat.norm_prepare(last, final_norm, norm, outputs);
+            project_head(outputs);
+            greedy(logits, dev_ids, outputs, vocab_size, s);
         }
         check(cudaGetLastError());
     }
@@ -620,7 +568,6 @@ struct Engine::Impl {
             check(cudaGraphLaunch(exec, s));
         } else
             forward(n, outputs);
-        if (outputs && cpu_bytes) split_head(outputs);
         if (outputs) check(cudaMemcpyAsync(ids_cpu, dev_ids, outputs * 4, cudaMemcpyDeviceToHost, s));
         check(cudaStreamSynchronize(s));
         pos += n;

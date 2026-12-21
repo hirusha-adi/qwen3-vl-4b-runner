@@ -44,8 +44,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--build", type=Path, default=ROOT / "build")
     parser.add_argument("--repeats", type=int, default=3)
-    parser.add_argument("--kv", type=int, choices=(4, 8, 16), default=8)
-    parser.add_argument("--compact", action="store_true")
     parser.add_argument("--task", choices=("rename", "stations", "headline"),
                         help="Defaults to both text tasks. The headline task requires mmproj-F16.gguf.")
     args = parser.parse_args()
@@ -53,17 +51,16 @@ def main():
         parser.error("--repeats must be positive")
     for name in ([args.task] if args.task else ["rename", "stations"]):
         prompt = ROOT / "tests/prompts" / (name + ".txt")
+        baseline = None
         for draft in (0, 7):
             rates = []
             build = args.build.resolve()
-            command = [build / "bin/qvl", "-f", prompt, "--kv", str(args.kv), "--draft", str(draft),
+            command = [build / "bin/qvl", "-f", prompt, "--draft", str(draft),
                        "-n", "1024" if name == "stations" else "512"]
             if name == "headline":
                 command.extend(["--image", newspaper_fixture(build)])
             else:
                 command.extend(["-c", "2048"])
-            if args.compact:
-                command.append("--compact")
             for _ in range(args.repeats):
                 run = subprocess.run(command, cwd=ROOT, capture_output=True)
                 stats = run.stderr.decode()
@@ -71,6 +68,10 @@ def main():
                 if run.returncode or not match:
                     raise SystemExit(stats)
                 check_response(name, prompt.read_bytes(), run.stdout)
+                if baseline is None:
+                    baseline = run.stdout
+                elif run.stdout != baseline:
+                    raise AssertionError(f"{name} draft={draft} changed the greedy response")
                 print(name, match[0], flush=True)
                 rates.append(float(match[1]))
             print(f"PASS {name} draft={draft} median={median(rates):.2f} tok/s", flush=True)

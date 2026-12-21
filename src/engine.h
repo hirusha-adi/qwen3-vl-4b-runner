@@ -9,13 +9,12 @@ namespace qvl {
 struct Image;
 struct Config {
     int context = 4096;
-    int kv = 4;
+    static constexpr int kv = 16;
     int batch = 256;
     int reserve = 640; // MiB for desktop and lazy runtime allocations
     int draft = 0;
     bool image = false;
     bool graphs = true;
-    bool cpu_head = true;
 };
 
 class Engine {
