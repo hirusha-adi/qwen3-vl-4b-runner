@@ -492,7 +492,10 @@ struct Engine::Impl {
         if (res.copies) check(cudaEventRecord(res.consumed[0], s));
         for (int i = 0; i < blocks; i++) {
             const auto &l = layers[i];
-            if (res.copies) {
+            // Only keys and values survive the last layer of a non-final
+            // prompt chunk. Avoid starting a copy we would never consume.
+            const bool cache_only = i == blocks - 1 && !outputs;
+            if (res.copies && !cache_only) {
                 // Slot i%2 is free after layer i-2 consumes it. This fork
                 // and join are part of the captured decode graph as well.
                 check(cudaStreamWaitEvent(res.copies, res.consumed[std::max(0, i - 1)]));
@@ -501,10 +504,12 @@ struct Engine::Impl {
                 check(cudaEventRecord(res.ready[i], res.copies));
             }
             mat.norm_prepare(x, l.pre, norm, n);
-            mat.run(l.q, a, n);
+            if (!cache_only) mat.run(l.q, a, n);
             mat.run(l.k, b, n);
             mat.run(l.v, c, n);
-            attention(a, b, c, l.qn, l.kn, l.cache, cfg.context, cfg.kv, dev_pos, work, mix, n, s);
+            attention(cache_only ? nullptr : a, b, c, l.qn, l.kn, l.cache, cfg.context, cfg.kv, dev_pos, work,
+                      cache_only ? nullptr : mix, n, s);
+            if (cache_only) break;
             mat.prepare(mix, l.proj.width, n);
             mat.run(l.proj, x, n, true);
             mat.norm_prepare(x, l.post, norm, n);
@@ -579,10 +584,12 @@ int Engine::position() const { return impl->pos; }
 std::vector<int> Engine::consume(std::span<const int> tokens, bool project, bool verify) {
     return impl->consume(tokens, project, verify);
 }
-void Engine::rollback() {
-    if (impl->saved < 0) throw std::logic_error("No verification to roll back");
-    // The old KV prefix is immutable. Rejected positions will be overwritten.
-    impl->pos = impl->saved;
+void Engine::keep_verified(int count) {
+    if (impl->saved < 0 || count < 1 || count > impl->pos - impl->saved)
+        throw std::logic_error("Invalid verified prefix");
+    // Causal attention already wrote the accepted rows. Rejected positions
+    // cannot affect the prefix and will be overwritten on the next step.
+    impl->pos = impl->saved + count;
     impl->saved = -1;
 }
 void Engine::write_logits(const std::string &path) {

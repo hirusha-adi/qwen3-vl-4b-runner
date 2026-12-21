@@ -97,11 +97,12 @@ template <int Bits>
 __global__ void prepare(const float *q, const float *k, const float *v, const float *qn, const float *kn,
                         Cache<Bits> cache, const int *pos, half *query, int rope_offset, const int *image_pos) {
     int lane = threadIdx.x;
-    int h = blockIdx.x;
+    // Put KV heads first so a cache-only launch can omit the query blocks.
+    int kv_h = blockIdx.x;
+    int h = kv_h - KV;
     int t = blockIdx.y;
     int p = *pos + t;
-    bool is_q = h < Q;
-    int kv_h = h - Q;
+    bool is_q = h >= 0;
     int ki = ((t * KV + kv_h) * D) + lane * Width;
     const float *src = is_q ? q + (t * Q + h) * D + lane * Width : k + ki;
     const float *norm = (is_q ? qn : kn) + lane * Width;
@@ -384,8 +385,10 @@ void run(const float *q, const float *k, const float *v, const float *qn, const 
          const int *image_pos) {
     Cache<Bits> cache{static_cast<unsigned char *>(base), capacity};
     auto *query = reinterpret_cast<half *>(work);
+    const int heads = q ? KV + Q : KV;
+    prepare<<<dim3(heads, n), 32, 0, stream>>>(q, k, v, qn, kn, cache, pos, query, rope_offset, image_pos);
+    if (!q) return;
     auto *partial = work + n * Q * D / 2;
-    prepare<<<dim3(Q + KV, n), 32, 0, stream>>>(q, k, v, qn, kn, cache, pos, query, rope_offset, image_pos);
     int parts;
     if (n < Tile) {
         parts = D / n; // At most one part per thread in finish.

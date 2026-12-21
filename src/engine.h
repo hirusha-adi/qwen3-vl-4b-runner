@@ -27,7 +27,7 @@ class Engine {
     // Process a chunk. A verify chunk returns the greedy next IDs for all
     // inputs. Ordinary prefill can skip the expensive vocabulary projection.
     std::vector<int> consume(std::span<const int> tokens, bool project, bool verify = false);
-    void rollback();
+    void keep_verified(int count);
     void write_logits(const std::string &path);
     int position() const;
 };

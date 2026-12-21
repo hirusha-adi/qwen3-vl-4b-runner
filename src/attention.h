@@ -15,6 +15,8 @@ size_t attn_work_floats(int capacity, int batch);
 // Text uses *pos + t + rope_offset. An image chunk supplies absolute
 // image_pos[n][3] coordinates (time, row, column) instead. Cache indices
 // and causal masking always use *pos + t.
+// Pass null q and out together to populate only the KV cache. In that
+// case qn and work are unused and may also be null.
 void attention(const float *q, const float *k, const float *v, const float *qn, const float *kn, void *cache,
                int capacity, int bits, const int *pos, float *work, float *out, int n, cudaStream_t stream,
                int rope_offset = 0, const int *image_pos = nullptr);

@@ -205,6 +205,27 @@ bool image_context(const Inputs &x, int bits) {
         if (!std::isfinite(out.p[i])) return false;
     const double error = reference_error(x, bits, out.p, rows, 0, positions);
     std::printf("KV %2d-bit: interleaved image/text CPU error %.7g\n", bits, error);
+
+    // Rebuild the prefix without computing any queries. Decoding the last
+    // token must give the same output, including after the position shift.
+    float *last = out.p + (rows - 1) * Width;
+    std::vector<float> expected(last, last + Width);
+    check(cudaMemset(cache.p, 0xff, qvl::kv_bytes(rows, bits)));
+    check(cudaMemset(last, 0xff, Width * sizeof(float)));
+    auto cache_only = [&](int t, int n, int shift, const int *coords = nullptr) {
+        qvl::attention(nullptr, x.k.p + t * KVWidth, x.v.p + t * KVWidth, nullptr, x.kn.p, cache.p, rows, bits,
+                       x.pos.p + t, nullptr, nullptr, n, nullptr, shift, coords);
+    };
+    cache_only(0, prefix, 0);
+    cache_only(prefix, patches, 0, image_pos.p);
+    cache_only(suffix, rows - suffix - 1, offset);
+    run(rows - 1, 1, offset);
+    check(cudaGetLastError());
+    check(cudaDeviceSynchronize());
+    if (!std::equal(expected.begin(), expected.end(), last)) {
+        std::fprintf(stderr, "KV %d-bit cache-only prefix changed the last token\n", bits);
+        return false;
+    }
     return error < 0.002;
 }
 

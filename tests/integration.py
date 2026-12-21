@@ -55,14 +55,14 @@ def test(args, tmp):
     print("PASS prompt IDs, greedy continuation and draft equivalence", flush=True)
 
     # An incrementing number interrupts the copied suffix. This exercises
-    # partial acceptance, rollback, replay and subsequent verification.
+    # partial acceptance, cache truncation and subsequent verification.
     numbered = "".join(f"{i}. {LINE}" for i in range(1, 4)) + "4. The quick brown fox"
     mixed = ["--raw", "-p", numbered, "-n", "48", "--batch", "8", "--kv", "8"]
     baseline, _ = generate(*mixed, "--draft", "0")
-    replay, log = generate(*mixed, "--draft", "7")
+    drafted, log = generate(*mixed, "--draft", "7")
     counts = re.search(r"accepted=(\d+)/(\d+)", log)
     check(counts and 0 < int(counts[1]) < int(counts[2]), "Expected both accepted and rejected drafts")
-    check(baseline == replay and b"5. The quick brown fox" in replay, "Incorrect continuation after rollback")
+    check(baseline == drafted and b"5. The quick brown fox" in drafted, "Incorrect continuation after rollback")
     print("PASS mixed acceptance and rollback", flush=True)
 
     if args.skip_ref or (args.ref is None and not (BIN / "qvl-ref").is_file()):

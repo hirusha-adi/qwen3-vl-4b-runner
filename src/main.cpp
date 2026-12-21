@@ -205,9 +205,7 @@ void run(qvl::Engine &engine, const qvl::Tokenizer &tok, const Options &o, const
         accepted += good;
         proposed += draft.size();
         if (good < int(draft.size())) {
-            engine.rollback();
-            // Restore the state frontier through the last accepted input.
-            engine.consume(std::span(input).first(good + 1), false);
+            engine.keep_verified(good + 1); // anchor and accepted proposals
             if (good == 0) cooldown = 8;
         }
         for (int j = 0; j <= good && more; j++) more = emit(next[j]);
