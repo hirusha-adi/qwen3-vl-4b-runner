@@ -40,7 +40,8 @@ void usage() {
   --batch N           prompt chunk size 1..512 (default adaptive)
   --reserve N         keep N MiB available for other apps (default 640)
   --vram-headroom N   alias for --reserve
-  --draft N           verify up to N matched suffix tokens (0..7, default 0)
+  --draft N           maximum proposed tokens per step (0..7, default 0)
+  --eagle PATH        EAGLE-3 predictor weights (default 2 proposals)
   --no-graph          submit decode kernels individually
   --bench N           repeat after warm-up, measure fixed length, suppress output
   --depth N           cycle prompt to exactly N input tokens for benchmarking
@@ -50,6 +51,7 @@ void usage() {
 }
 Options parse(int argc, char **argv) {
     Options o;
+    bool explicit_draft = false;
     for (int i = 1; i < argc; ++i) {
         std::string opt = argv[i];
         auto next = [&] {
@@ -102,9 +104,12 @@ Options parse(int argc, char **argv) {
             o.fixed_batch = true;
         } else if (opt == "--reserve" || opt == "--vram-headroom")
             o.cfg.reserve = number(0, 8192);
-        else if (opt == "--draft")
+        else if (opt == "--eagle")
+            o.cfg.eagle = next();
+        else if (opt == "--draft") {
+            explicit_draft = true;
             o.cfg.draft = number(0, 7);
-        else if (opt == "--kv") {
+        } else if (opt == "--kv") {
             if (number(4, 16) != qvl::Config::kv)
                 throw std::runtime_error("Quantized KV caches change model output. Use --kv 16 or omit --kv.");
         } else if (opt == "-h" || opt == "--help") {
@@ -112,6 +117,10 @@ Options parse(int argc, char **argv) {
             std::exit(0);
         } else
             throw std::runtime_error("Unknown option " + opt);
+    }
+    if (!o.cfg.eagle.empty() && !o.cfg.draft) {
+        if (explicit_draft) throw std::runtime_error("--eagle requires at least one proposal");
+        o.cfg.draft = 2;
     }
     o.cfg.image = !o.image.empty();
     if (o.cfg.image && (o.raw || o.depth || !o.ids.empty()))
@@ -212,9 +221,11 @@ void run(qvl::Engine &engine, const qvl::Tokenizer &tok, const Options &o, const
     while (more) {
         int anchor = history.back();
         Tokens draft;
-        if (o.cfg.draft && cooldown == 0) {
-            draft = lookup.propose(std::min(o.cfg.draft, o.count - emitted - 1));
-        }
+        const int limit = std::min(o.cfg.draft, o.count - emitted - 1);
+        if (!o.cfg.eagle.empty() && limit)
+            draft = engine.propose(anchor, limit);
+        else if (limit && !cooldown)
+            draft = lookup.propose(limit);
         ++steps;
         if (draft.empty()) {
             if (cooldown) --cooldown;

@@ -95,7 +95,7 @@ __device__ __forceinline__ float warp_sum(float a) {
 }
 
 // One warp per Q or K head. Rotate queries and keys at the same coordinates.
-template <int Bits>
+template <int Bits, bool Eagle>
 __global__ void prepare(const float *q, const float *k, const float *v, const float *qn, const float *kn,
                         Cache<Bits> cache, const int *pos, half *query, int rope_offset, const int *image_pos) {
     int lane = threadIdx.x;
@@ -107,16 +107,18 @@ __global__ void prepare(const float *q, const float *k, const float *v, const fl
     bool is_q = h >= 0;
     int ki = ((t * KV + kv_h) * D) + lane * Width;
     const float *src = is_q ? q + (t * Q + h) * D + lane * Width : k + ki;
-    const float *norm = (is_q ? qn : kn) + lane * Width;
     float x[Width], ss = 0;
 #pragma unroll
     for (int j = 0; j < Width; ++j) {
         x[j] = src[j];
-        ss += x[j] * x[j];
+        if constexpr (!Eagle) ss += x[j] * x[j];
     }
-    const float rms = rsqrtf(warp_sum(ss) / D + Eps);
+    if constexpr (!Eagle) {
+        const float *norm = (is_q ? qn : kn) + lane * Width;
+        const float rms = rsqrtf(warp_sum(ss) / D + Eps);
 #pragma unroll
-    for (int j = 0; j < Width; ++j) x[j] *= rms * norm[j];
+        for (int j = 0; j < Width; ++j) x[j] *= rms * norm[j];
+    }
 
     // Share two rotary frequencies per lane across 64 pairs. Each pair
     // spans opposite halves of the head, 16 lanes apart.
@@ -127,10 +129,13 @@ __global__ void prepare(const float *q, const float *k, const float *v, const fl
 #pragma unroll
     for (int i = 0; i < Frequencies; ++i) {
         const int pair = lane * Frequencies + i;
-        // Interleaved sections [24, 20, 20, 0]. With the pinned ggml
-        // layout, pairs 61 and 62 use the zero fourth coordinate.
-        int coord = image_pos ? image_pos[3 * t + pair % 3] : p + rope_offset;
-        if (pair == 61 || pair == 62) coord = 0;
+        int coord = p;
+        if constexpr (!Eagle) {
+            // Interleaved sections [24, 20, 20, 0]. With the pinned ggml
+            // layout, pairs 61 and 62 use the zero fourth coordinate.
+            coord = image_pos ? image_pos[3 * t + pair % 3] : p + rope_offset;
+            if (pair == 61 || pair == 62) coord = 0;
+        }
         float theta = powf(powf(Base, -1.0f / Pairs), float(pair));
         sincosf(float(coord) * theta, &sn[i], &cs[i]);
     }
@@ -386,14 +391,15 @@ __global__ void finish(const int *pos, const float *partial, int n, int parts, f
     out[h * D + d] = y;
 }
 
-template <int Bits>
+template <int Bits, bool Eagle = false>
 void run(const float *q, const float *k, const float *v, const float *qn, const float *kn, void *base, int capacity,
          const int *pos, float *work, float *out, int n, cudaStream_t stream, int rope_offset,
          const int *image_pos) {
     Cache<Bits> cache{static_cast<unsigned char *>(base), capacity};
     auto *query = reinterpret_cast<half *>(work);
     const int heads = q ? KV + Q : KV;
-    prepare<<<dim3(heads, n), 32, 0, stream>>>(q, k, v, qn, kn, cache, pos, query, rope_offset, image_pos);
+    prepare<Bits, Eagle>
+        <<<dim3(heads, n), 32, 0, stream>>>(q, k, v, qn, kn, cache, pos, query, rope_offset, image_pos);
     if (!q) return;
     auto *partial = work + n * Q * D / 2;
     int parts;
@@ -431,6 +437,12 @@ void attention(const float *q, const float *k, const float *v, const float *qn, 
         run<8>(q, k, v, qn, kn, cache, capacity, pos, work, out, n, stream, rope_offset, image_pos);
     else
         run<4>(q, k, v, qn, kn, cache, capacity, pos, work, out, n, stream, rope_offset, image_pos);
+}
+
+void eagle_attention(const float *q, const float *k, const float *v, void *cache, int capacity, const int *pos,
+                     float *work, float *out, int n, cudaStream_t stream) {
+    if (n == 0) return;
+    run<16, true>(q, k, v, nullptr, nullptr, cache, capacity, pos, work, out, n, stream, 0, nullptr);
 }
 
 } // namespace qvl

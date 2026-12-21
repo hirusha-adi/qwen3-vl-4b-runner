@@ -23,4 +23,9 @@ void attention(const float *q, const float *k, const float *v, const float *qn, 
                int capacity, int bits, const int *pos, float *work, float *out, int n, cudaStream_t stream,
                int rope_offset = 0, const int *image_pos = nullptr);
 
+// EAGLE-3 uses unnormalized Q/K, text RoPE for all pairs and its own FP16
+// cache. The same null q/out convention supports a cache-only prefix.
+void eagle_attention(const float *q, const float *k, const float *v, void *cache, int capacity, const int *pos,
+                     float *work, float *out, int n, cudaStream_t stream);
+
 } // namespace qvl

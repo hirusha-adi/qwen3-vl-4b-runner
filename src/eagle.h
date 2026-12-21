@@ -1,0 +1,21 @@
+#pragma once
+#include <cuda_runtime_api.h>
+#include <memory>
+#include <string>
+
+namespace qvl {
+
+// A proposal-only, single-layer EAGLE-3 model. Only the target emits tokens.
+class Eagle {
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+
+  public:
+    Eagle(const std::string &path, int context, int batch, cudaStream_t stream);
+    ~Eagle();
+    void reset();
+    void begin(int pos);
+    void capture(int layer, const float *x, int n);
+    int predict(int pos, int step, const float *embedding);
+};
+} // namespace qvl

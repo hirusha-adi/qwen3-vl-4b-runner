@@ -223,4 +223,5 @@ int main() {
     test_norm(2560);
     test_norm_prepare();
     test_greedy(151936);
+    test_greedy(32000);
 }

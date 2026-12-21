@@ -13,6 +13,7 @@ struct Config {
     int batch = 256;
     int reserve = 640; // MiB for desktop and lazy runtime allocations
     int draft = 0;
+    std::string eagle;
     bool image = false;
     bool graphs = true;
 };
@@ -30,6 +31,7 @@ class Engine {
     std::vector<int> consume(std::span<const int> tokens, bool project, bool verify = false);
     void consume_image(const Image &image);
     void keep_verified(int count);
+    std::vector<int> propose(int anchor, int count);
     void write_logits(const std::string &path);
     int position() const;
 };

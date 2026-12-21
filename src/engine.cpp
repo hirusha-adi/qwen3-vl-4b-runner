@@ -1,4 +1,5 @@
 #include "engine.h"
+#include "eagle.h"
 #include "vision.h"
 #include "projection.h"
 #include "attention.h"
@@ -170,6 +171,7 @@ struct Reader {
 
 struct Engine::Impl {
     Config cfg;
+    std::unique_ptr<Eagle> eagle;
     Resources res;
     cudaStream_t s = res.stream;
     int pos = 0, saved = -1;
@@ -201,6 +203,7 @@ struct Engine::Impl {
         if (available_vram() < reserve + 128 * MiB)
             throw std::runtime_error("Insufficient VRAM for CUDA state and desktop reserve");
         Reader f(path);
+        if (!cfg.eagle.empty()) eagle = std::make_unique<Eagle>(cfg.eagle, cfg.context, cfg.batch, s);
         emb_type = f.select("token_embd.weight", vocab_size, hidden, true);
         check_host_memory(ggml_row_size(emb_type, hidden) * vocab_size + 64 * MiB);
         const int batch = cfg.batch;
@@ -461,6 +464,7 @@ struct Engine::Impl {
         }
     }
     void reset() {
+        if (eagle) eagle->reset();
         next_check = 0;
         pos = 0;
         rope_offset = 0;
@@ -493,6 +497,7 @@ struct Engine::Impl {
                                       res.copies));
                 check(cudaEventRecord(res.ready[i], res.copies));
             }
+            if (eagle) eagle->capture(i, x, n);
             mat.norm_prepare(x, l.pre, norm, n);
             if (!cache_only) mat.run(l.q, a, n);
             mat.run(l.k, b, n);
@@ -558,6 +563,7 @@ struct Engine::Impl {
                 const auto *src = image.embeddings.data() + (4 * first + j) * hidden;
                 check(cudaMemcpy2DAsync(dst, stride, src, 4 * stride, stride, n, cudaMemcpyHostToDevice, s));
             }
+            if (eagle) eagle->begin(pos);
             forward(n, 0, true);
             check(cudaStreamSynchronize(s));
             pos += n;
@@ -584,6 +590,7 @@ struct Engine::Impl {
         saved = verify ? pos : -1;
         check(cudaMemcpyAsync(dev_pos, &pos, sizeof(pos), cudaMemcpyHostToDevice, s));
         check(cudaMemcpyAsync(x, emb_cpu, n * hidden * 4, cudaMemcpyHostToDevice, s));
+        if (eagle) eagle->begin(pos);
         const int outputs = verify ? n : int(project);
         if (cfg.graphs && outputs == n) {
             // Captured RoPE offsets are scalar kernel arguments.
@@ -619,6 +626,19 @@ std::vector<int> Engine::consume(std::span<const int> tokens, bool project, bool
     return impl->consume(tokens, project, verify);
 }
 void Engine::consume_image(const Image &image) { impl->consume_image(image); }
+std::vector<int> Engine::propose(int anchor, int count) {
+    if (!impl->eagle || count < 0 || count > impl->cfg.draft || impl->pos + count >= impl->cfg.context ||
+        anchor < 0 || anchor >= vocab_size) throw std::logic_error("Invalid EAGLE-3 proposal");
+    std::vector<int> tokens;
+    const auto type = impl->emb_type;
+    for (int i = 0; i < count; ++i) {
+        const auto *row = impl->embeddings.data() + ggml_row_size(type, hidden) * anchor;
+        ggml_get_type_traits(type)->to_float(row, impl->emb_cpu, hidden);
+        anchor = impl->eagle->predict(impl->pos, i, impl->emb_cpu);
+        tokens.push_back(anchor);
+    }
+    return tokens;
+}
 void Engine::keep_verified(int count) {
     if (impl->saved < 0 || count < 1 || count > impl->pos - impl->saved)
         throw std::logic_error("Invalid verified prefix");

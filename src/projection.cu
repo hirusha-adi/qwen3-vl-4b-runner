@@ -189,11 +189,14 @@ void add_feature(float *x, const float *feature, int n, cudaStream_t stream) {
     add_feature_kernel<<<n * hidden_width / 256, 256, 0, stream>>>(x, feature);
 }
 void greedy(const float *logits, int *out, int n, int vocab_size, cudaStream_t stream) {
-    if (vocab_size != vocabulary) throw std::logic_error("Unexpected vocabulary size");
+    if (vocab_size != vocabulary && vocab_size != 32000) throw std::logic_error("Unexpected vocabulary size");
     // Caller provides (1+2*128) ints of scratch per row.
     int *ids = out + n;
     float *scores = reinterpret_cast<float *>(ids + 128 * n);
-    best<vocabulary, 128><<<dim3(128, n), 256, 0, stream>>>(logits, ids, nullptr, scores);
+    if (vocab_size == vocabulary)
+        best<vocabulary, 128><<<dim3(128, n), 256, 0, stream>>>(logits, ids, nullptr, scores);
+    else
+        best<32000, 128><<<dim3(128, n), 256, 0, stream>>>(logits, ids, nullptr, scores);
     best<128, 1><<<dim3(1, n), 256, 0, stream>>>(scores, out, ids, nullptr);
 }
 void rms(const float *x, const float *scale, float *out, int n, int width, cudaStream_t stream) {
