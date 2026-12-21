@@ -2,6 +2,52 @@
 
 The [benchmark report](performance.md) covers end-user workloads. The [CSV](measurements.csv) contains individual trials. These tests ran on the same shared RTX 5060. Rates are median decode tokens per second unless labeled prefill. Small differences can disappear with changes in GPU load.
 
+## From history lookup to adaptive prediction
+
+The goal was to improve open-ended writing and original code while preserving every greedy output byte from `7f8d5f9`. Three lines of work ran in parallel, covering attention and packing, projection kernels and proposal quality. Timed GPU jobs ran one at a time. These are local experiments on a desktop GPU. [Final results](performance.md) include stricter checks on ordinary output. The [CSV](measurements.csv) retains the screens and the slower trials.
+
+### Which proposals helped
+
+The [weather explanation](../tests/prompts/prose.txt) and [Python file search](../tests/prompts/code.txt) produced 256 timed tokens after the first prediction. Early trials used context 2,048 and batch 8. The first four rows compare three normal outputs per cell to the saved baseline. The neural predictor screens use three iterations of `--bench` per cell, followed by separate output comparisons. All numbers are median decode tokens/s.
+
+| Candidate | Weather | Python | Decision |
+|---|---:|---:|---|
+| Original greedy | 139.50 | 141.23 | Keep as the byte reference |
+| History lookup, up to seven | 144.43 | 154.32 | Keep for long matches |
+| External 32 MiB n-gram table | 146.69 | 167.51 | Skip the extra dataset |
+| Same table, stricter continuation cutoff | 152.85 | 180.81 | Helped code but fell short on prose |
+| BF16 helper, one guess | 159.25 | 190.75 | A short window helps prose |
+| BF16 helper, two guesses | 151.08 | 210.96 | More code predictions survive |
+| BF16 helper, three guesses | 127.15 | 195.33 | Too many wasted passes on prose |
+| BF16 helper, four guesses | 109.51 | 194.57 | Reject as a fixed policy |
+| Q8 helper, one guess | 163.05 | 206.17 | Lower helper memory cost |
+| Q8 helper, two guesses | 161.23 | 230.05 | Good code throughput |
+| Q8 helper, three guesses | 140.18 | 226.64 | Reserve for confident continuations |
+
+The [EAGLE-3 checkpoint](https://huggingface.co/taobao-mnn/Qwen3-VL-4B-Instruct-Eagle3) predicts only candidate IDs. Only the helper receives the extra 8-bit packing. Its matrix payload falls from about 416 to 221 MiB. The real model remains the original Q4_K_M, with a full FP16 cache. A draft error costs time. Every emitted token still comes from the full target model.
+
+We tested 20 combinations of score gaps and maximum depth on each prompt. The adaptive policy checks a second candidate at the **same** position when the two best scores differ by less than 2. It continues a chain only after gaps of at least 3, then 4. These are empirical cutoffs. On the prose prefix, taking the second choice 23 times in 119 forks helped the target finish in 161 steps. On Python, 10 second choices won in 41 forks. Strong matches in the prompt or answer still bypass the helper. See [how the branches share the prefix](architecture.md#adaptive-verification-with---fast).
+
+The `Threshold screen` rows in the CSV list the fork, second and third score gaps and maximum depth in order. A cutoff of 99 was used to effectively disable a continuation or force a fork. These were single runs for selecting a policy. The short code screen below timed 128 tokens. Its kernel-only variants leave the helper off.
+
+### Which CUDA changes helped
+
+| Experiment | Observation |
+|---|---|
+| Contiguous softmax statistics only | Three visible 256-token runs reached 142.57 on prose and 142.51 on Python. Further KV loop unrolling did little. |
+| Capture input and output copies in CUDA graphs | The short code screen measured 141.63 alone and 139.90 with the statistics change. Retain the existing transfer path. |
+| Pack the attention result directly in the final reduction | Removed one activation pass per block. The short code screen reached 144.33 alone and 147.36 with contiguous statistics. |
+| Combine both attention changes with adaptive branches | Four 256-token runs improved prose from 179.93 to 190.67 and Python from 234.04 to 240.51. Keep both. Each branch and its packed activations matched serial decoding bit for bit. |
+| Paired Q4_K integer operations with the original FP32 order | Passed bitwise checks but the 128-token code screen fell to 133.39. An alternate weight layout reached 138.38. With BF16 drafting and fused attention, both combinations stayed below 156 on prose and 210 on Python. Keep the original layout. |
+| Vary warps per block and loop unrolling | Nine schedules passed bitwise checks at two, three and four rows. The two most common widths kept the original four warps and two-way unroll. The four-row mixed schedule gained 1.37% initially and 1.08% on a repeat with 21 iterations. The gain covered only projections at that width, so we kept the simpler launch policy. |
+| Fit the cache to the requested output and tile the helper | A 36-token input plus 257 outputs needs 292 KV rows. This uses 41.1 MiB of target cache, down from 288 MiB at context 2,048. Eight-row helper tiles remove three duplicate BF16 matrices, a second cuBLAS handle and batch-sized work buffers. |
+
+Memory pressure can dominate small kernel gains. In the four-run comparison on the longer C++ prompt, 121.7 MiB of weights initially spilled to RAM and placement changed repeatedly. The same binary measured 79.33 to 204.56 tokens/s. In another round with 640 MiB reserved for the desktop, the adaptive medians fell to 83.55 for C++, 114.05 for station JSON and 92.15 for the image. Output parity held. The CSV labels that build `Before memory tuning`. The final fast preset targets 320 MiB free and keeps the placement checks active. An explicit `--reserve 640` restores the larger cushion. Slowdowns can recur as other applications use more memory.
+
+### Helper startup
+
+The 436,899,680-byte checkpoint must pass the pinned SHA-256 check before use. Both loaders accepted the original and rejected a copy with one changed bit. Five alternating host-only loads after warm-up measured 1,537 ms median with the bundled implementation and 495 ms with OpenSSL Crypto. CMake selects OpenSSL when available, with the bundled implementation as a fallback. These times include reading and checking the helper. They do not contribute to decode throughput.
+
 ## Changes for output fidelity
 
 The current runner prioritizes preserving the original Unsloth Q4_K_M and the greedy result. The [current measurements](performance.md) include only runs with the FP16 cache. The historical Blackwell experiments cover revisions through `3284ecd`. Some of their flags and code paths have since been retired.

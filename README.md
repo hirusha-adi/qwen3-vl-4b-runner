@@ -1,28 +1,30 @@
 # Qwen3-VL-4B-Instruct CUDA runner
 
-The default model is [Unsloth Qwen3-VL-4B-Instruct Q4_K_M](https://huggingface.co/unsloth/Qwen3-VL-4B-Instruct-GGUF/tree/main). The `qvl` executable runs one text or image prompt at a time with greedy decoding on a shared GPU. It uses a custom C++20 and CUDA forward pass in [src/engine.cpp](src/engine.cpp). For [image prompts](#image-prompts), add the matching F16 projector. See [the architecture guide](docs/architecture.md) for the model dimensions, image processing and CUDA kernels.
+`qvl` runs one text or image prompt at a time on a CUDA GPU. It uses [Unsloth Qwen3-VL-4B-Instruct Q4_K_M](https://huggingface.co/unsloth/Qwen3-VL-4B-Instruct-GGUF/tree/main), the matching F16 vision projector and an FP16 key/value cache. The runner loads the published GGUF directly. It rejects lossy repacks and reduced-precision cache settings.
 
-The runner uses the original GGUF and an **FP16 key/value cache**. The published Q4_K_M weights are already quantized. qvl does not requantize them. It rejects legacy compact copies and reduced-precision cache settings.
+**Use `--fast` for verified generation.** A [small EAGLE-3 helper](https://huggingface.co/taobao-mnn/Qwen3-VL-4B-Instruct-Eagle3) suggests possible next tokens. Qwen checks them together and chooses every token that reaches the output. When the helper is unsure, Qwen can check two alternatives at the same position. Long repeated passages can be copied from earlier text and verified in one pass.
 
-Drafting is optional. It reuses earlier token sequences as proposals, then verifies them with the same arithmetic as greedy decoding. The [workload tests](tests/workloads.py) require the entire response to match the undrafted bytes. Other engines, GPU builds and prefill settings can still produce different answers.
+On a shared **RTX 5060 8 GB**, all six tasks had median decode rates above 180 tokens/s. Each cell below is the median of three separate runs. All 18 accelerated outputs matched the ordinary greedy output byte for byte. The first three tests compare prefixes. The last three also validate the complete requested result.
 
-On a shared **RTX 5060 8 GB**, all 30 responses passed validation. Each result below is the median decode rate in tokens/s across five complete generations with the original Q4_K_M and FP16 cache.
-
-| Workload | Greedy | Greedy with `--draft 7` |
+| Task | Greedy | `--fast` |
 |---|---:|---:|
-| Headline from an image, returned as JSON | 139.25 | **194.67** |
-| Ten JSON records | 140.82 | **192.54** |
-| Exact Python rename | 139.95 | **360.28** |
+| Weather explanation, 256 timed tokens | 145.41 | **189.93** |
+| New Python program, 256 timed tokens | 144.93 | **252.57** |
+| C++ Fibonacci program, 128 timed tokens | 140.96 | **218.98** |
+| Newspaper headline from an image as JSON | 139.99 | **203.77** |
+| Ten JSON records | 143.54 | **233.82** |
+| Exact Python rename | 143.13 | **415.05** |
 
-Decode timing excludes model loading, image encoding and prompt processing. Repeated structures help drafting. Rates above 180 are workload-dependent. On a separate 512-token coding prompt, ordinary qvl reached 139.19 and llama.cpp reached 123.56 with FP16 cache. The previously measured Ollama tag reached 23.49 by its own counter with partial GPU offload.
+On the [same fixed-context C++ benchmark](docs/performance.md#same-prompt-across-engines), the final three-run medians were **222.38** for fast mode, **135.59** for ordinary qvl, **123.65** for llama.cpp and **19.57** for Ollama. Ollama used its installed tag, partial GPU placement and its own timing counter.
 
-See [current measurements and reproduction](docs/performance.md), [optimization history](docs/experiments.md) and [individual trials](docs/measurements.csv).
+These are single-stream generation speeds. Loading, image encoding and prompt processing take additional time. A 1,025-token C++ output also matched exactly, with 221.08 tokens/s over the 1,024 timed tokens. Speeds vary with the prompt and available GPU memory. One of the three fast rename runs slowed to 46.81 tokens/s. See [all measurements and engine baselines](docs/performance.md), [individual trials](docs/measurements.csv), [architecture](docs/architecture.md) and [what worked and what failed](docs/experiments.md).
 
 ## Run
 
-From the repository root, after building and downloading the model, run
+After [downloading the weights](#download) and [building](#build-from-scratch), run from the repository root. The first command needs the optional helper.
 
 ```sh
+./build/bin/qvl --fast -p 'Explain why a sunset looks red.' -n 256
 ./build/bin/qvl -f tests/prompts/stations.txt --draft 7 -c 2048 -n 1024
 ./build/bin/qvl -p 'Explain why a sunset looks red.' -n 128
 ./build/bin/qvl -f my-long-prompt.txt -n 256
@@ -41,9 +43,21 @@ hf download unsloth/Qwen3-VL-4B-Instruct-GGUF Qwen3-VL-4B-Instruct-Q4_K_M.gguf \
 echo "d4dcd426bfba75752a312b266b80fec8136fbaca13c62d93b7ac41fa67f0492b  models/Qwen3-VL-4B-Instruct-Q4_K_M.gguf" | sha256sum -c -
 ```
 
+### Optional helper for fast mode
+
+Download the [pinned predictor](https://huggingface.co/taobao-mnn/Qwen3-VL-4B-Instruct-Eagle3/tree/8b00f848c19ea6d1494bb329cf45836f8c09ef4c) once, about 437 MB. The runner checks its SHA-256 and tensor layout at load time. Only the helper’s candidate calculation uses the extra 8-bit weight packing. This leaves the Qwen model and image projector unchanged.
+
+```sh
+hf download taobao-mnn/Qwen3-VL-4B-Instruct-Eagle3 model.safetensors \
+    --revision 8b00f848c19ea6d1494bb329cf45836f8c09ef4c --local-dir models/eagle3
+echo "f02c6c694b065450e86beb35e3ac3c2e778c26cd5aadad01fb4eb347400af832  models/eagle3/model.safetensors" | sha256sum -c -
+```
+
+Without the helper, omit `--fast` for ordinary greedy generation or use `--draft 7` for history lookup. With a custom checkpoint location, use `--fast --eagle PATH`. The loader accepts only the pinned predictor.
+
 ## Build from scratch
 
-The tested system used Linux, an RTX 5060, CUDA 13.5 with cuBLAS, GCC 15, CMake 3.28 or newer, Ninja, OpenMP and PCRE2 (8-bit). The build targets SM 120. The first configure downloads a SHA-256-pinned [llama.cpp revision](https://github.com/ggml-org/llama.cpp/tree/8ea3a8cca4b68d767486c86d16d291d6884ffcd3) for GGUF, CPU operations and CUDA quantization primitives. Its license is in [third_party/llama.cpp-LICENSE](third_party/llama.cpp-LICENSE).
+The tested system used Linux, an RTX 5060, CUDA 13.5 with cuBLAS, GCC 15, CMake 3.28 or newer, Ninja, OpenMP and PCRE2 (8-bit). The build targets SM 120. CMake uses OpenSSL Crypto when available to speed up file verification. The bundled SHA-256 implementation works without it. The first configure downloads a SHA-256-pinned [llama.cpp revision](https://github.com/ggml-org/llama.cpp/tree/8ea3a8cca4b68d767486c86d16d291d6884ffcd3) for GGUF, CPU operations and CUDA quantization primitives. Its license is in [third_party/llama.cpp-LICENSE](third_party/llama.cpp-LICENSE).
 
 ```sh
 ./build.sh
@@ -60,7 +74,7 @@ Download the matching vision projector (about 836 MB). Pass one still image and 
 hf download unsloth/Qwen3-VL-4B-Instruct-GGUF mmproj-F16.gguf \
     --revision 00c00da0690c4b14b5539b02c4ea5d7c9102b35e --local-dir models
 echo "1b9f4e92f0fbda14d7d7b58baed86039b8a980fe503d9d6a9393f25c0028f1fc  models/mmproj-F16.gguf" | sha256sum -c -
-./build/bin/qvl --image photo.jpg -p 'Describe this picture.' -n 128
+./build/bin/qvl --fast --image photo.jpg -p 'Describe this picture.' -n 128
 python3 tests/vision.py
 python3 tests/workloads.py --task headline --repeats 5
 ```
@@ -71,8 +85,8 @@ The default projector path is `models/mmproj-F16.gguf`. Override it with `--mmpr
 
 Qwen3-VL-4B-Instruct has 4.02 billion parameters in the language GGUF. Its 36 full-attention layers have 32 query heads and eight key/value heads. The image path adds three stages of DeepStack features from the F16 projector. The vocabulary projection shares weights with the input embedding table. The runner keeps a copy in RAM to dequantize just the selected input rows, and places the output projection on the GPU when space permits.
 
-- `--vram-headroom` targets 640 MiB of free VRAM by default. When weights spill to RAM, qvl stages vocabulary rows on the GPU to keep the output arithmetic consistent. It exits if it cannot reclaim enough VRAM for the reserve.
-- The context starts at 4,096 tokens and grows to fit the prompt and output. `--ctx` sets a fixed capacity up to 262,144. Long prompts can move entire cache layers to host RAM and reduce throughput. The cache precision stays at FP16. `--kv 16` is accepted for compatibility.
+- `--fast` uses about 221 MiB of GPU memory for the helper’s matrices, plus a separate 4 KiB per token and temporary buffers. It targets 320 MiB of free VRAM. Ordinary mode targets 640 MiB. Use `--reserve N` or `--vram-headroom N` to set either target. When weights spill to RAM, qvl stages vocabulary rows on the GPU to keep the output arithmetic consistent. It exits if it cannot reclaim enough VRAM for the reserve.
+- The context fits the input and requested output automatically. `--ctx` sets a fixed capacity up to 262,144. Long prompts can move entire cache layers to host RAM and reduce throughput. The cache precision stays at FP16. `--kv 16` is accepted for compatibility.
 - `--draft 7` verifies up to seven proposed tokens per step. This helps most with repeated formatting and code edits. It is off by default. A mismatch retains only the verified prefix.
 
 | Context capacity | FP16 cache across 36 layers |
@@ -90,6 +104,7 @@ These figures exclude weights, workspace and the image encoder. The maximum cont
 python3 tests/integration.py
 python3 tests/long_context.py
 python3 tests/workloads.py --repeats 5
+python3 tests/workloads.py --fast --repeats 3
 ./build/bin/qvl -f tests/prompts/fibonacci.txt -c 2048 -n 129 --draft 7 --bench 5
 ./build/bin/qvl -p 'Compute the Fibonacci sequence in C++ and print it.' -c 2048 --depth 512 -n 129 --bench 3
 ```
@@ -98,10 +113,10 @@ For a matched 512-token coding prompt, build the comparison target and run the b
 
 ```sh
 cmake --build build --target qvl-llama-bench
-python3 tools/benchmark.py --kv 16 --repeats 5
+python3 tools/benchmark.py --fast --kv 16 --repeats 5
 ```
 
-The CUDA tests exercise attention and packed projections. The integration test checks the Instruct template, raw token IDs, a repeated continuation and draft rejection. It also compares logits when `qvl-ref` is available. The long test asks for one fact embedded in a large archive. These are smoke tests. Retrieval at the maximum context has not been evaluated.
+The two `--fast` test commands require the helper. The workload test also needs the image projector. Omit `--fast` to run the original comparisons. The CUDA tests exercise attention and packed projections. The integration test checks the Instruct template, raw token IDs, a repeated continuation and draft rejection. It also compares logits when `qvl-ref` is available. The long test asks for one fact embedded in a large archive. These are smoke tests. Retrieval at the maximum context has not been evaluated.
 
 For manual comparisons, save prompt IDs and FP32 logits with `--ids` and `--logits`. Pass the IDs to qvl-ref and compare both rows with `python3 tools/compare.py reference.f32 actual.f32`.
 

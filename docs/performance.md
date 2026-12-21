@@ -2,7 +2,56 @@
 
 Measured on 21 December 2026 on a shared 8 GB GeForce RTX 5060 (SM 120, 145 W limit), Ryzen 7 5700X, Linux and CUDA 13.5. About 4 GiB of VRAM was free before most runs. GPU clocks and desktop activity varied. The [per-run CSV](measurements.csv) includes the comparison runs, parameter sweeps and experimental kernels. The five Ollama responses appear under two timing conventions. Blank cells indicate metrics the harness did not collect. All rates below are tokens per second. Tables use medians unless marked otherwise.
 
-## Current runner with FP16 cache
+## Adaptive generation on the original model
+
+**All six median decode rates exceeded 180 tokens/s.** The slowest median was 189.93 on an explanation of how the ocean affects inland weather. Of the 18 accelerated trials, 17 exceeded 180. One rename run slowed down during both prefill and decode. That run is included. The test did not log its weight placement, so the exact cause is unknown.
+
+| Task | Input | Timed output | Greedy median | Fast median | Fast range | Second choices used / forks |
+|---|---:|---:|---:|---:|---:|---:|
+| [Weather explanation](../tests/prompts/prose.txt) | 36 | 256 | 145.41 | **189.93** | 187.97–190.63 | 23 / 119 |
+| [Python file search](../tests/prompts/code.txt) | 38 | 256 | 144.93 | **252.57** | 245.63–253.20 | 10 / 41 |
+| [C++ Fibonacci](../tests/prompts/fibonacci.txt) | 512 | 128 | 140.96 | **218.98** | 218.93–220.44 | 9 / 35 |
+| [Station JSON](../tests/prompts/stations.txt) | 69 | 578 | 143.54 | **233.82** | 233.02–233.88 | 12 / 98 |
+| [Python rename](../tests/prompts/rename.txt) | 283 | 242 | 143.13 | **415.05** | 46.81–415.06 | 0 / 1 |
+| [Newspaper image](../tests/prompts/headline.txt) | 393 | 115 | 139.99 | **203.77** | 201.44–250.94 | 1 / 6 |
+
+Run the following from the repository root with the helper and image projector installed.
+
+```sh
+python3 tests/workloads.py --fast --repeats 3
+```
+
+The harness starts a new process for each trial and compares stdout byte for byte. The first three tasks use fixed prefixes. The others run to the model's stop marker and validate the requested edit, schema or headline. All 36 outputs matched their task’s first greedy answer. One additional run per task also matched the saved outputs from `7f8d5f9`, before the predictor and attention changes. These tests check preservation of the original model’s behavior. They do not assess the factual accuracy of the prose or compile the generated programs.
+
+Both modes used the same prompt processing, context sized to the request and 320 MiB desktop reserve. The default reserve without `--fast` is 640 MiB. The image includes 325 visual positions. Decode excludes startup, image encoding, prefill and the first token. It includes proposal generation, rejected work, graph setup, verification and output. The counter counts only tokens from the target. In a longer, separate check, 1,025 C++ tokens matched byte for byte. The 1,024 timed tokens ran at 136.46 greedy and 221.08 fast with context 1,536 and the two modes’ default reserves.
+
+### Final binary and memory pressure
+
+After switching the helper’s file check to OpenSSL, we checked the six responses again against the original binary. All six matched. Their first fast runs ranged from 187.79 to 414.00 tokens/s. The weather test also matched with a three-row batch and graphs disabled, a fixed chain of seven guesses, and forced offload. With 1,024 MiB reserved, 478.6 MiB of weights moved to host memory and weather generation fell to 41.77 tokens/s.
+
+Two more rename trials reached 415.81 and 106.00 tokens/s. The slower one began with 741.1 MiB of weights in system RAM. Check the `mapped` figure on stderr when investigating a slowdown. `--fast` leaves 320 MiB free by default and `--reserve` overrides it. The desktop’s actual demand can change between or during requests.
+
+### Same prompt across engines
+
+The fixed-context comparison uses the same 512-token C++ prompt and 128 timed decode tokens, batch 512 and context 2,048. The two qvl modes use a 320 MiB reserve. Each column is a separate round. The runner’s weight placement changes as other programs use GPU memory.
+
+| Engine | Round 1 (5 runs) | Round 2 (5 runs) | Final build (3 runs) |
+|---|---:|---:|---:|
+| qvl greedy | 139.52 | 140.22 | 135.59 |
+| qvl `--fast` | **221.67** | 103.13 | **222.38** |
+| Stock llama.cpp library, FP16 KV | 123.34 | 124.07 | 123.65 |
+| Ollama, own counter | — | — | 19.57 |
+
+In the first and final rounds both qvl modes kept all decoder weights on the GPU. In the second, fast mode moved 235.8 MiB to system RAM and was slower than greedy. The extra context alone takes about 198 MiB more target KV than this prompt needs. The final Ollama run used its own GGUF tag and partial GPU placement. Its counter includes 129 predictions. Dividing 128 by the same duration gives 19.42 tokens/s. The [earlier five-run Ollama baseline](#earlier-three-engine-baseline) measured **23.49** by Ollama’s counter, or **23.30** normalized to 128 tokens. For upstream `llama-bench` results see [the stock benchmark](#stock-llama-bench).
+
+```sh
+cmake --build build --target qvl-llama-bench
+python3 tools/benchmark.py --fast --repeats 3
+```
+
+Add `--skip-ollama` to run without the local Ollama server. The [CSV](measurements.csv) labels the ordinary output comparisons `Adaptive comparison`, the fixed-context rounds `Adaptive pilot`, `Adaptive matched` and `Final engines`, and the long check `Long C++ output`. The CSV also includes the checks against the old binary under `Compatibility` and `Final loader check`. The [tuning notes](experiments.md) cover the helper, thresholds, GPU kernels and memory pressure.
+
+## Earlier FP16 results with history lookup
 
 The baseline for output comparisons is ordinary qvl greedy decoding using the downloaded Unsloth Q4_K_M weights, the F16 projector for images and the same prefill settings. Drafting uses matching projection and attention reductions. For the three validated workloads we checked every response against the complete undrafted bytes. See [architecture](architecture.md) and [the reason for each change](experiments.md).
 
@@ -25,7 +74,7 @@ The 27,349-token retrieval test also passed with FP16 KV. It took 75.43 seconds 
 
 ### General generation
 
-On the 512-token [coding prompt](../tests/prompts/fibonacci.txt), the updated `tools/benchmark.py --skip-ollama --repeats 5` comparison gave the following medians. Both engines used fully GPU-resident weights, FP16 KV and no speculation. The `FP16 matched` and `FP16 complete` groups in the CSV identify the current measurements.
+On the 512-token [coding prompt](../tests/prompts/fibonacci.txt), the updated `tools/benchmark.py --skip-ollama --repeats 5` comparison gave the following medians. Both engines used fully GPU-resident weights, FP16 KV and no speculation. The `FP16 matched` and `FP16 complete` groups in the CSV identify those earlier measurements.
 
 | Engine | Prefill | Decode |
 |---|---:|---:|

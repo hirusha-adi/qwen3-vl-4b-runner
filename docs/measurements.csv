@@ -408,3 +408,329 @@ FP16 matched,llama.cpp,512,128,2,5630.0,122.85,,
 FP16 matched,llama.cpp,512,128,3,5555.1,123.56,,
 FP16 matched,llama.cpp,512,128,4,5609.3,123.98,,
 FP16 matched,llama.cpp,512,128,5,5646.9,121.58,,
+Proposal screen prose,base,36,256,1,618.5,140.85,0,0
+Proposal screen prose,base,36,256,2,609.0,139.35,0,0
+Proposal screen prose,base,36,256,3,575.5,139.50,0,0
+Proposal screen code,base,38,256,1,588.2,141.23,0,0
+Proposal screen code,base,38,256,2,581.1,142.24,0,0
+Proposal screen code,base,38,256,3,601.5,139.39,0,0
+Proposal screen prose,suffix,36,256,1,561.8,143.91,3,18
+Proposal screen prose,suffix,36,256,2,597.6,144.43,3,18
+Proposal screen prose,suffix,36,256,3,605.5,144.96,3,18
+Proposal screen code,suffix,38,256,1,620.8,155.96,25,57
+Proposal screen code,suffix,38,256,2,606.5,153.94,25,57
+Proposal screen code,suffix,38,256,3,613.4,154.32,25,57
+Proposal screen prose,plane,36,256,1,608.6,142.57,0,0
+Proposal screen prose,plane,36,256,2,606.6,141.96,0,0
+Proposal screen prose,plane,36,256,3,601.6,143.09,0,0
+Proposal screen code,plane,38,256,1,617.3,142.51,0,0
+Proposal screen code,plane,38,256,2,618.0,136.81,0,0
+Proposal screen code,plane,38,256,3,587.4,143.13,0,0
+Proposal screen prose,plane-unroll,36,256,1,602.6,138.42,0,0
+Proposal screen prose,plane-unroll,36,256,2,600.1,141.75,0,0
+Proposal screen prose,plane-unroll,36,256,3,601.9,142.68,0,0
+Proposal screen code,plane-unroll,38,256,1,614.6,142.06,0,0
+Proposal screen code,plane-unroll,38,256,2,609.2,141.70,0,0
+Proposal screen code,plane-unroll,38,256,3,616.1,141.75,0,0
+Proposal screen prose,ngram,36,256,1,607.2,146.77,36,377
+Proposal screen prose,ngram,36,256,2,614.7,146.69,36,377
+Proposal screen prose,ngram,36,256,3,593.6,142.00,36,377
+Proposal screen code,ngram,38,256,1,596.4,167.70,83,404
+Proposal screen code,ngram,38,256,2,599.7,167.26,83,404
+Proposal screen code,ngram,38,256,3,577.2,167.51,83,404
+Proposal screen prose,narrow,36,256,1,590.5,152.85,36,249
+Proposal screen prose,narrow,36,256,2,604.4,153.82,36,249
+Proposal screen prose,narrow,36,256,3,601.5,148.38,36,249
+Proposal screen code,narrow,38,256,1,606.5,172.95,77,298
+Proposal screen code,narrow,38,256,2,599.4,180.81,77,298
+Proposal screen code,narrow,38,256,3,634.1,185.55,77,298
+Kernel screen code,plane-pack,38,128,1,644.3,147.36,0,0
+Kernel screen code,plane-pack,38,128,2,647.9,147.94,0,0
+Kernel screen code,plane-pack,38,128,3,648.9,146.83,0,0
+Kernel screen rename,plane-pack,283,242,1,2451.5,377.98,184,217
+Kernel screen rename,plane-pack,283,242,2,2418.3,380.06,184,217
+Kernel screen rename,plane-pack,283,242,3,2370.2,374.61,184,217
+Kernel screen code,plane-graph,38,128,1,601.3,139.90,0,0
+Kernel screen code,plane-graph,38,128,2,603.7,140.56,0,0
+Kernel screen code,plane-graph,38,128,3,594.0,132.23,0,0
+Kernel screen rename,plane-graph,283,242,1,2318.0,351.46,184,217
+Kernel screen rename,plane-graph,283,242,2,2224.5,357.19,184,217
+Kernel screen rename,plane-graph,283,242,3,2297.6,366.25,184,217
+Kernel screen code,graph,38,128,1,616.2,141.64,0,0
+Kernel screen code,graph,38,128,2,624.4,141.63,0,0
+Kernel screen code,graph,38,128,3,604.8,136.15,0,0
+Kernel screen rename,graph,283,242,1,2274.7,339.18,184,217
+Kernel screen rename,graph,283,242,2,2278.2,357.44,184,217
+Kernel screen rename,graph,283,242,3,2353.4,367.86,184,217
+Kernel screen code,pack,38,128,1,639.9,144.92,0,0
+Kernel screen code,pack,38,128,2,628.8,144.33,0,0
+Kernel screen code,pack,38,128,3,620.5,141.58,0,0
+Kernel screen rename,pack,283,242,1,2295.6,350.08,184,217
+Kernel screen rename,pack,283,242,2,2242.9,350.44,184,217
+Kernel screen rename,pack,283,242,3,2261.1,354.82,184,217
+Kernel screen code,layout,38,128,1,710.2,138.38,0,0
+Kernel screen code,layout,38,128,2,707.0,140.11,0,0
+Kernel screen code,layout,38,128,3,705.0,137.15,0,0
+Kernel screen rename,layout,283,242,1,2901.2,380.54,184,217
+Kernel screen rename,layout,283,242,2,2924.5,393.86,184,217
+Kernel screen rename,layout,283,242,3,2859.4,378.02,184,217
+Kernel screen code,ordered,38,128,1,648.7,133.93,0,0
+Kernel screen code,ordered,38,128,2,684.5,133.29,0,0
+Kernel screen code,ordered,38,128,3,689.7,133.39,0,0
+Kernel screen rename,ordered,283,242,1,2343.4,384.14,184,217
+Kernel screen rename,ordered,283,242,2,2284.2,386.83,184,217
+Kernel screen rename,ordered,283,242,3,2257.7,391.01,184,217
+Helper screen code,BF16 draft 2,38,256,1,289.7,208.06,142,225
+Helper screen code,BF16 draft 2,38,256,2,572.9,213.47,142,225
+Helper screen code,BF16 draft 2,38,256,3,586.3,210.96,142,225
+Helper screen prose,BF16 draft 2,36,256,1,271.0,151.08,95,320
+Helper screen prose,BF16 draft 2,36,256,2,566.6,150.42,95,320
+Helper screen prose,BF16 draft 2,36,256,3,576.1,151.38,95,320
+Helper screen code,BF16 draft 1,38,256,1,299.7,189.15,107,148
+Helper screen code,BF16 draft 1,38,256,2,572.6,190.75,107,148
+Helper screen code,BF16 draft 1,38,256,3,583.5,190.84,107,148
+Helper screen prose,BF16 draft 1,36,256,1,279.5,158.97,77,178
+Helper screen prose,BF16 draft 1,36,256,2,574.2,160.55,77,178
+Helper screen prose,BF16 draft 1,36,256,3,574.5,159.25,77,178
+Helper screen code,BF16 draft 3,38,256,1,284.7,194.36,157,292
+Helper screen code,BF16 draft 3,38,256,2,560.9,195.33,157,292
+Helper screen code,BF16 draft 3,38,256,3,524.1,195.77,157,292
+Helper screen prose,BF16 draft 3,36,256,1,281.2,126.27,99,467
+Helper screen prose,BF16 draft 3,36,256,2,571.8,127.54,99,467
+Helper screen prose,BF16 draft 3,36,256,3,566.5,127.15,99,467
+Helper screen code,BF16 draft 4,38,256,1,294.7,192.29,170,340
+Helper screen code,BF16 draft 4,38,256,2,581.5,194.57,170,340
+Helper screen code,BF16 draft 4,38,256,3,596.2,195.77,170,340
+Helper screen prose,BF16 draft 4,36,256,1,267.3,109.51,102,609
+Helper screen prose,BF16 draft 4,36,256,2,590.7,110.40,102,609
+Helper screen prose,BF16 draft 4,36,256,3,576.5,109.39,102,609
+Helper screen code,Q8 draft 1,38,256,1,616.6,203.57,107,148
+Helper screen code,Q8 draft 1,38,256,2,602.6,208.30,107,148
+Helper screen code,Q8 draft 1,38,256,3,588.1,206.17,107,148
+Helper screen prose,Q8 draft 1,36,256,1,587.0,156.31,76,179
+Helper screen prose,Q8 draft 1,36,256,2,500.5,163.05,76,179
+Helper screen prose,Q8 draft 1,36,256,3,569.2,165.14,76,179
+Helper screen code,Q8 draft 2,38,256,1,589.0,230.05,142,225
+Helper screen code,Q8 draft 2,38,256,2,581.7,230.69,142,225
+Helper screen code,Q8 draft 2,38,256,3,568.8,228.63,142,225
+Helper screen prose,Q8 draft 2,36,256,1,565.3,162.65,94,322
+Helper screen prose,Q8 draft 2,36,256,2,557.6,161.20,94,322
+Helper screen prose,Q8 draft 2,36,256,3,563.6,161.23,94,322
+Helper screen code,Q8 draft 3,38,256,1,587.5,226.05,158,289
+Helper screen code,Q8 draft 3,38,256,2,576.2,228.96,158,289
+Helper screen code,Q8 draft 3,38,256,3,576.8,226.64,158,289
+Helper screen prose,Q8 draft 3,36,256,1,567.1,140.18,98,470
+Helper screen prose,Q8 draft 3,36,256,2,571.4,139.72,98,470
+Helper screen prose,Q8 draft 3,36,256,3,558.7,140.72,98,470
+Helper screen code,ordered draft 2,38,256,1,301.5,205.91,142,225
+Helper screen code,ordered draft 2,38,256,2,663.3,209.10,142,225
+Helper screen code,ordered draft 2,38,256,3,678.6,210.40,142,225
+Helper screen prose,ordered draft 1,36,256,1,244.4,157.58,77,178
+Helper screen prose,ordered draft 1,36,256,2,655.5,154.92,77,178
+Helper screen prose,ordered draft 1,36,256,3,650.4,154.02,77,178
+Helper screen code,layout draft 2,38,256,1,299.4,212.69,142,225
+Helper screen code,layout draft 2,38,256,2,642.8,193.35,142,225
+Helper screen code,layout draft 2,38,256,3,575.7,206.60,142,225
+Helper screen prose,layout draft 1,36,256,1,280.6,152.19,77,178
+Helper screen prose,layout draft 1,36,256,2,614.9,155.03,77,178
+Helper screen prose,layout draft 1,36,256,3,678.1,160.31,77,178
+Threshold screen prose,fork/second/third/depth 1.5/1.5/3/3,36,256,1,576.2,171.74,98,318
+Threshold screen prose,fork/second/third/depth 99/99/99/1,36,256,1,566.9,166.46,89,332
+Threshold screen prose,fork/second/third/depth 1.5/99/99/1,36,256,1,562.2,167.53,87,279
+Threshold screen prose,fork/second/third/depth 1.0/99/99/1,36,256,1,552.0,169.03,86,259
+Threshold screen prose,fork/second/third/depth 0.5/99/99/1,36,256,1,557.3,165.20,81,240
+Threshold screen prose,fork/second/third/depth 1.5/3/99/2,36,256,1,557.1,173.97,93,289
+Threshold screen prose,fork/second/third/depth 1.5/4/99/2,36,256,1,566.1,170.54,91,282
+Threshold screen prose,fork/second/third/depth 2/3/99/2,36,256,1,555.5,176.44,95,302
+Threshold screen prose,fork/second/third/depth 3/3/99/2,36,256,1,559.7,172.85,95,320
+Threshold screen prose,fork/second/third/depth 2/3/4/3,36,256,1,566.5,174.84,95,302
+Threshold screen prose,fork/second/third/depth 1/2/4/3,36,256,1,562.8,171.24,93,287
+Threshold screen prose,fork/second/third/depth .5/2/4/3,36,256,1,555.7,169.96,89,266
+Threshold screen prose,fork/second/third/depth 0/2/4/3,36,256,1,559.7,169.34,85,210
+Threshold screen prose,fork/second/third/depth 0/3/4/3,36,256,1,558.2,172.77,84,192
+Threshold screen prose,fork/second/third/depth 1.5/3/4/3,36,256,1,564.0,173.11,93,289
+Threshold screen prose,fork/second/third/depth 2/4/6/4,36,256,1,558.2,173.40,93,295
+Threshold screen prose,fork/second/third/depth 3/4/6/4,36,256,1,559.3,171.18,93,312
+Threshold screen prose,fork/second/third/depth 4/4/6/4,36,256,1,558.9,169.76,93,324
+Threshold screen prose,fork/second/third/depth 3/5/7/4,36,256,1,549.0,168.37,91,309
+Threshold screen prose,fork/second/third/depth 5/6/7/4,36,256,1,555.0,166.72,90,328
+Threshold screen code,fork/second/third/depth 1.5/1.5/3/3,38,256,1,576.6,234.46,150,247
+Threshold screen code,fork/second/third/depth 99/99/99/1,38,256,1,575.3,195.03,116,302
+Threshold screen code,fork/second/third/depth 1.5/99/99/1,38,256,1,566.2,204.80,116,201
+Threshold screen code,fork/second/third/depth 1.0/99/99/1,38,256,1,566.3,202.05,113,190
+Threshold screen code,fork/second/third/depth 0.5/99/99/1,38,256,1,561.3,199.00,110,181
+Threshold screen code,fork/second/third/depth 1.5/3/99/2,38,256,1,563.6,232.91,140,215
+Threshold screen code,fork/second/third/depth 1.5/4/99/2,38,256,1,563.9,225.53,134,213
+Threshold screen code,fork/second/third/depth 2/3/99/2,38,256,1,567.8,233.01,140,224
+Threshold screen code,fork/second/third/depth 3/3/99/2,38,256,1,568.8,232.97,141,238
+Threshold screen code,fork/second/third/depth 2/3/4/3,38,256,1,569.9,230.21,142,236
+Threshold screen code,fork/second/third/depth 1/2/4/3,38,256,1,561.0,230.22,144,236
+Threshold screen code,fork/second/third/depth .5/2/4/3,38,256,1,570.2,231.55,143,228
+Threshold screen code,fork/second/third/depth 0/2/4/3,38,256,1,563.7,230.34,142,218
+Threshold screen code,fork/second/third/depth 0/3/4/3,38,256,1,573.0,231.22,139,202
+Threshold screen code,fork/second/third/depth 1.5/3/4/3,38,256,1,568.0,233.99,142,226
+Threshold screen code,fork/second/third/depth 2/4/6/4,38,256,1,566.0,224.14,135,230
+Threshold screen code,fork/second/third/depth 3/4/6/4,38,256,1,567.5,224.69,136,245
+Threshold screen code,fork/second/third/depth 4/4/6/4,38,256,1,567.9,223.40,136,257
+Threshold screen code,fork/second/third/depth 3/5/7/4,38,256,1,564.0,217.43,129,236
+Threshold screen code,fork/second/third/depth 5/6/7/4,38,256,1,562.4,208.29,125,269
+Adaptive attention prose,fused,36,256,1,624.0,189.09,95,302
+Adaptive attention prose,fused,36,256,2,608.8,189.68,95,302
+Adaptive attention prose,fused,36,256,3,612.5,191.98,95,302
+Adaptive attention prose,fused,36,256,4,611.9,191.65,95,302
+Adaptive attention fibonacci,fused,512,128,1,2965.9,97.90,65,124
+Adaptive attention fibonacci,fused,512,128,2,2767.5,79.33,65,124
+Adaptive attention fibonacci,fused,512,128,3,2852.9,110.29,65,124
+Adaptive attention fibonacci,fused,512,128,4,3010.4,204.56,65,124
+Adaptive attention code,fused,38,256,1,605.8,239.56,142,236
+Adaptive attention code,fused,38,256,2,594.8,241.46,142,236
+Adaptive attention code,fused,38,256,3,579.9,239.00,142,236
+Adaptive attention code,fused,38,256,4,594.9,241.91,142,236
+Adaptive attention prose,separate,36,256,1,598.8,179.60,95,302
+Adaptive attention prose,separate,36,256,2,565.1,180.26,95,302
+Adaptive attention prose,separate,36,256,3,575.1,179.56,95,302
+Adaptive attention prose,separate,36,256,4,563.9,180.27,95,302
+Adaptive attention fibonacci,separate,512,128,1,3042.3,188.64,65,124
+Adaptive attention fibonacci,separate,512,128,2,3015.4,211.28,65,124
+Adaptive attention fibonacci,separate,512,128,3,2960.1,211.90,65,124
+Adaptive attention fibonacci,separate,512,128,4,3008.4,213.17,65,124
+Adaptive attention code,separate,38,256,1,614.1,239.71,142,236
+Adaptive attention code,separate,38,256,2,587.2,234.03,142,236
+Adaptive attention code,separate,38,256,3,591.8,232.74,142,236
+Adaptive attention code,separate,38,256,4,569.7,234.04,142,236
+Before memory tuning prose,greedy,36,256,1,629.6,146.44,0,0
+Before memory tuning prose,greedy,36,256,2,631.6,146.61,0,0
+Before memory tuning prose,greedy,36,256,3,614.1,145.22,0,0
+Before memory tuning prose,fast,36,256,1,624.7,188.19,95,302
+Before memory tuning prose,fast,36,256,2,615.5,190.40,95,302
+Before memory tuning prose,fast,36,256,3,622.7,190.14,95,302
+Before memory tuning code,greedy,38,256,1,632.3,146.25,0,0
+Before memory tuning code,greedy,38,256,2,631.4,146.40,0,0
+Before memory tuning code,greedy,38,256,3,634.0,144.53,0,0
+Before memory tuning code,fast,38,256,1,599.6,233.27,142,236
+Before memory tuning code,fast,38,256,2,592.7,233.55,142,236
+Before memory tuning code,fast,38,256,3,589.5,239.17,142,236
+Before memory tuning fibonacci,greedy,512,128,1,2023.8,133.17,0,0
+Before memory tuning fibonacci,greedy,512,128,2,2096.9,131.40,0,0
+Before memory tuning fibonacci,greedy,512,128,3,2086.7,130.87,0,0
+Before memory tuning fibonacci,fast,512,128,1,2105.7,87.61,65,124
+Before memory tuning fibonacci,fast,512,128,2,1997.8,77.32,65,124
+Before memory tuning fibonacci,fast,512,128,3,2155.4,83.55,65,124
+Before memory tuning stations,greedy,69,578,1,376.6,132.92,0,0
+Before memory tuning stations,greedy,69,578,2,388.6,90.84,0,0
+Before memory tuning stations,greedy,69,578,3,418.8,91.75,0,0
+Before memory tuning stations,fast,69,578,1,399.3,117.18,338,705
+Before memory tuning stations,fast,69,578,2,431.5,92.80,338,705
+Before memory tuning stations,fast,69,578,3,423.1,114.05,338,705
+Before memory tuning rename,greedy,283,242,1,1484.1,87.15,0,0
+Before memory tuning rename,greedy,283,242,2,1525.4,136.54,0,0
+Before memory tuning rename,greedy,283,242,3,1463.0,101.45,0,0
+Before memory tuning rename,fast,283,242,1,1459.6,239.67,202,230
+Before memory tuning rename,fast,283,242,2,1500.2,222.73,202,230
+Before memory tuning rename,fast,283,242,3,1505.9,226.33,202,230
+Before memory tuning headline,greedy,393,115,1,1349.8,28.22,0,0
+Before memory tuning headline,greedy,393,115,2,1331.3,32.60,0,0
+Before memory tuning headline,greedy,393,115,3,1324.1,28.18,0,0
+Before memory tuning headline,fast,393,115,1,1010.8,96.74,77,123
+Before memory tuning headline,fast,393,115,2,1129.2,92.15,77,123
+Before memory tuning headline,fast,393,115,3,1024.9,86.48,77,123
+Adaptive comparison prose,greedy,36,256,1,625.5,145.43,0,0
+Adaptive comparison prose,greedy,36,256,2,611.3,145.41,0,0
+Adaptive comparison prose,greedy,36,256,3,618.0,145.36,0,0
+Adaptive comparison prose,fast,36,256,1,614.2,190.63,95,302
+Adaptive comparison prose,fast,36,256,2,606.9,189.93,95,302
+Adaptive comparison prose,fast,36,256,3,619.8,187.97,95,302
+Adaptive comparison code,greedy,38,256,1,632.1,145.79,0,0
+Adaptive comparison code,greedy,38,256,2,631.3,144.93,0,0
+Adaptive comparison code,greedy,38,256,3,629.1,144.87,0,0
+Adaptive comparison code,fast,38,256,1,632.5,252.57,142,236
+Adaptive comparison code,fast,38,256,2,618.2,253.20,142,236
+Adaptive comparison code,fast,38,256,3,608.3,245.63,142,236
+Adaptive comparison fibonacci,greedy,512,128,1,2186.9,139.63,0,0
+Adaptive comparison fibonacci,greedy,512,128,2,2228.6,140.96,0,0
+Adaptive comparison fibonacci,greedy,512,128,3,2221.8,141.00,0,0
+Adaptive comparison fibonacci,fast,512,128,1,2153.1,218.98,65,124
+Adaptive comparison fibonacci,fast,512,128,2,2244.0,220.44,65,124
+Adaptive comparison fibonacci,fast,512,128,3,2239.9,218.93,65,124
+Adaptive comparison stations,greedy,69,578,1,440.4,143.54,0,0
+Adaptive comparison stations,greedy,69,578,2,433.1,143.64,0,0
+Adaptive comparison stations,greedy,69,578,3,430.6,142.39,0,0
+Adaptive comparison stations,fast,69,578,1,424.8,233.02,336,707
+Adaptive comparison stations,fast,69,578,2,427.2,233.82,336,707
+Adaptive comparison stations,fast,69,578,3,416.4,233.88,336,707
+Adaptive comparison rename,greedy,283,242,1,1526.8,143.26,0,0
+Adaptive comparison rename,greedy,283,242,2,1511.1,143.13,0,0
+Adaptive comparison rename,greedy,283,242,3,1522.8,141.69,0,0
+Adaptive comparison rename,fast,283,242,1,1518.6,415.05,202,231
+Adaptive comparison rename,fast,283,242,2,527.5,46.81,202,231
+Adaptive comparison rename,fast,283,242,3,1486.6,415.06,202,231
+Adaptive comparison headline,greedy,393,115,1,1496.1,138.14,0,0
+Adaptive comparison headline,greedy,393,115,2,1437.6,139.99,0,0
+Adaptive comparison headline,greedy,393,115,3,1443.7,141.09,0,0
+Adaptive comparison headline,fast,393,115,1,1489.4,250.94,77,123
+Adaptive comparison headline,fast,393,115,2,1494.4,203.77,77,123
+Adaptive comparison headline,fast,393,115,3,1447.7,201.44,77,123
+Adaptive pilot,greedy,512,128,1,3175.2,138.77,0,0
+Adaptive pilot,greedy,512,128,2,3141.4,139.52,0,0
+Adaptive pilot,greedy,512,128,3,3151.9,140.26,0,0
+Adaptive pilot,greedy,512,128,4,3167.8,138.29,0,0
+Adaptive pilot,greedy,512,128,5,3158.3,140.33,0,0
+Adaptive pilot,fast,512,128,1,3166.5,216.74,65,124
+Adaptive pilot,fast,512,128,2,3073.1,220.25,65,124
+Adaptive pilot,fast,512,128,3,3090.3,223.05,65,124
+Adaptive pilot,fast,512,128,4,3119.3,223.00,65,124
+Adaptive pilot,fast,512,128,5,3099.9,221.67,65,124
+Adaptive pilot,llama.cpp,512,128,1,5688.1,123.54,,
+Adaptive pilot,llama.cpp,512,128,2,5730.0,122.82,,
+Adaptive pilot,llama.cpp,512,128,3,5613.9,123.34,,
+Adaptive pilot,llama.cpp,512,128,4,5659.1,123.66,,
+Adaptive pilot,llama.cpp,512,128,5,5596.0,121.98,,
+Adaptive matched,greedy,512,128,1,3193.2,141.95,0,0
+Adaptive matched,greedy,512,128,2,3189.7,140.22,0,0
+Adaptive matched,greedy,512,128,3,3122.7,140.17,0,0
+Adaptive matched,greedy,512,128,4,3196.0,141.79,0,0
+Adaptive matched,greedy,512,128,5,3203.5,139.26,0,0
+Adaptive matched,fast,512,128,1,3053.3,102.05,65,124
+Adaptive matched,fast,512,128,2,3139.2,103.13,65,124
+Adaptive matched,fast,512,128,3,3077.4,103.12,65,124
+Adaptive matched,fast,512,128,4,3137.7,103.31,65,124
+Adaptive matched,fast,512,128,5,3068.7,103.19,65,124
+Adaptive matched,llama.cpp,512,128,1,5766.1,122.11,,
+Adaptive matched,llama.cpp,512,128,2,5745.9,124.97,,
+Adaptive matched,llama.cpp,512,128,3,5682.8,124.07,,
+Adaptive matched,llama.cpp,512,128,4,5571.5,122.58,,
+Adaptive matched,llama.cpp,512,128,5,5677.1,124.76,,
+Long C++ output,greedy,512,1024,1,2276.0,136.46,0,0
+Long C++ output,fast,512,1024,1,2175.2,221.08,546,996
+Final loader check,prose,36,256,1,620.7,187.79,95,302
+Final loader check,code,38,256,1,633.6,249.58,142,236
+Final loader check,fibonacci,512,128,1,2148.2,220.08,65,124
+Final loader check,stations,69,578,1,447.9,234.83,336,707
+Final loader check,rename,283,242,1,1553.7,414.00,202,231
+Final loader check,headline,393,115,1,1491.5,262.52,77,123
+Final loader check,rename,283,242,2,1564.8,415.81,202,231
+Final loader check,rename,283,242,3,1335.1,106.00,202,231
+Final loader check,prose reserve 1024,36,256,1,199.1,41.77,95,302
+Compatibility,prose,36,256,1,604.6,184.80,95,302
+Compatibility,prose batch 3 no graph,36,256,1,422.5,185.54,95,302
+Compatibility,prose fixed seven,36,256,1,606.5,89.41,101,1064
+Compatibility,code,38,256,1,619.9,246.70,142,236
+Compatibility,fibonacci,512,128,1,2219.0,217.99,65,124
+Compatibility,stations,69,578,1,432.9,228.09,336,707
+Compatibility,rename,283,242,1,1502.1,403.23,202,231
+Compatibility,headline,393,115,1,1435.5,251.40,77,123
+Final engines,greedy,512,128,1,3061.1,132.34,0,0
+Final engines,greedy,512,128,2,3043.3,135.59,0,0
+Final engines,greedy,512,128,3,3050.7,136.37,0,0
+Final engines,fast,512,128,1,3040.1,217.06,65,124
+Final engines,fast,512,128,2,3082.9,222.38,65,124
+Final engines,fast,512,128,3,3135.9,223.77,65,124
+Final engines,llama.cpp,512,128,1,5743.7,124.41,,
+Final engines,llama.cpp,512,128,2,5725.6,123.65,,
+Final engines,llama.cpp,512,128,3,5688.0,123.41,,
+Final engines,Ollama normalized,512,128,1,2018.0,19.49,,
+Final engines,Ollama counter,512,129,1,2018.0,19.65,,
+Final engines,Ollama normalized,512,128,2,2068.4,18.41,,
+Final engines,Ollama counter,512,129,2,2068.4,18.56,,
+Final engines,Ollama normalized,512,128,3,1949.8,19.42,,
+Final engines,Ollama counter,512,129,3,1949.8,19.57,,
