@@ -1,0 +1,1 @@
+Read the main headline. Return a JSON array with one object per word in reading order. Each object must have exactly two keys, "position" (an integer starting at 1) and "word" (preserve the original capitalization). Return only the JSON array without Markdown or explanation.

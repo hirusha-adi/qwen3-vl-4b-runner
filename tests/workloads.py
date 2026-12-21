@@ -1,4 +1,4 @@
-"""Measure complete responses, checking the edit and structured output after every run."""
+"""Measure complete responses and validate the requested output after every run."""
 
 import argparse
 import json
@@ -6,6 +6,8 @@ from pathlib import Path
 import re
 from statistics import median
 import subprocess
+
+from vision import newspaper_fixture
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -18,6 +20,13 @@ def check_response(name, source, output):
         return
 
     records = json.loads(output)
+    if name == "headline":
+        words = "A Powdery Surface Is Closely Explored".split()
+        expected = [{"position": i, "word": word} for i, word in enumerate(words, 1)]
+        if records != expected or any(type(item["position"]) is not int for item in records):
+            raise ValueError(f"Incorrect headline or word positions: {records}")
+        return
+
     if not isinstance(records, list) or len(records) != 10:
         raise ValueError("Expected an array of ten stations")
     numbers = {"latitude", "longitude", "elevation_m"}
@@ -37,7 +46,8 @@ def main():
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--kv", type=int, choices=(4, 8, 16), default=8)
     parser.add_argument("--compact", action="store_true")
-    parser.add_argument("--task", choices=("rename", "stations"))
+    parser.add_argument("--task", choices=("rename", "stations", "headline"),
+                        help="Defaults to both text tasks. The headline task requires mmproj-F16.gguf.")
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
@@ -45,8 +55,13 @@ def main():
         prompt = ROOT / "tests/prompts" / (name + ".txt")
         for draft in (0, 7):
             rates = []
-            command = [args.build.resolve() / "bin/qvl", "-f", prompt, "-c", "2048",
-                       "--kv", str(args.kv), "--draft", str(draft), "-n", "512" if name == "rename" else "1024"]
+            build = args.build.resolve()
+            command = [build / "bin/qvl", "-f", prompt, "--kv", str(args.kv), "--draft", str(draft),
+                       "-n", "1024" if name == "stations" else "512"]
+            if name == "headline":
+                command.extend(["--image", newspaper_fixture(build)])
+            else:
+                command.extend(["-c", "2048"])
             if args.compact:
                 command.append("--compact")
             for _ in range(args.repeats):
