@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -21,6 +22,36 @@ template <class T> struct Buffer {
     ~Buffer() { cudaFree(p); }
 };
 
+void test_split_prefill(const Matrix &matrix) {
+    // Exercise cuts inside a GEMM tile, on a tile boundary, and in the short final tile.
+    constexpr int n = 128, tile_rows = 96;
+    const int k = matrix.width;
+    const size_t row_bytes = ggml_row_size(matrix.type, k);
+    Buffer<float> x(n * k), expected(n * rows), actual(n * rows);
+    Buffer<unsigned char> quant(2 * n * k), tile(2 * tile_rows * k), tail(rows * row_bytes);
+    for (int i = 0; i < n * k; ++i) x.p[i] = float(i % 29 - 14) / 16;
+    Projection p{};
+    p.tile = tile.p;
+    p.tile_bytes = 2 * tile_rows * k;
+    p.quant = quant.p;
+    check(cublasCreate(&p.blas));
+    std::fill_n(expected.p, n * rows, 0.375f);
+    p.prepare(x.p, k, n);
+    p.run(matrix, expected.p, n, true);
+    check(cudaDeviceSynchronize());
+    for (int split : {32, 96, 128, 224}) {
+        const Matrix prefix{matrix.data, matrix.type, split, k};
+        const Matrix suffix{tail.p, matrix.type, rows - split, k};
+        std::memcpy(tail.p, static_cast<const char *>(matrix.data) + split * row_bytes, suffix.rows * row_bytes);
+        std::fill_n(actual.p, n * rows, 0.375f);
+        p.run(prefix, actual.p, n, true, rows, &suffix);
+        check(cudaDeviceSynchronize());
+        if (std::memcmp(expected.p, actual.p, n * rows * sizeof(float)))
+            throw std::runtime_error("Splitting a prefill matrix changed its result");
+    }
+    check(cublasDestroy(p.blas));
+}
+
 void test(int k, ggml_type type) {
     std::mt19937 rng(k);
     const size_t bytes = rows * ggml_row_size(type, k);
@@ -31,6 +62,7 @@ void test(int k, ggml_type type) {
     if (ggml_quantize_chunk(type, w.data(), weights.p, 0, 2 * rows, k, nullptr) != 2 * bytes)
         throw std::runtime_error("Weight quantization failed");
     const Matrix gate{weights.p, type, rows, k}, up{weights.p + bytes, type, rows, k};
+    if (k == 9728) test_split_prefill(gate);
     Buffer<float> x(verify_max * k);
     std::uniform_real_distribution<float> input(-1.5f, 1.5f);
     for (int i = 0; i < verify_max * k; ++i) x.p[i] = input(rng);

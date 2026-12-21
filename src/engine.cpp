@@ -234,6 +234,11 @@ struct Engine::Impl {
         ids_cpu = (int *)res.alloc(rows * 4, true);
         emb_cpu = (float *)res.alloc(4 * batch * hidden, true);
         size_t cache_size = kv_bytes(cfg.context, cfg.kv);
+        // If the cache alone spills, the output pages will already be in
+        // RAM. Leave the desktop a similar margin to those reclaimable pages.
+        const size_t free_before_cache = available_vram();
+        if (free_before_cache < reserve + blocks * cache_size + 64 * MiB && free_before_cache > reserve + 512 * MiB)
+            reserve += 320 * MiB;
         // Very large contexts can also spill complete attention layers.
         void *caches = nullptr;
         for (; gpu_caches > 0; --gpu_caches) {
@@ -506,12 +511,18 @@ struct Engine::Impl {
             mat.norm_prepare(x, l.post, norm, n);
             mat.ffn(l.gate, l.up, a, b, n);
             mat.prepare(a, ff, n);
-            mat.run(l.down, x, n, true, hidden);
+            // GEMV computes each row independently. For GEMM, reassemble
+            // the original tile shape before the multiply.
+            const bool join = res.copies && n > verify_max;
+            if (!join) mat.run(l.down, x, n, true, hidden);
             if (res.copies) {
                 check(cudaStreamWaitEvent(s, res.ready[i]));
                 auto part = l.streamed;
                 part.data = buffers[i % 2];
-                mat.run(part, x + l.down.rows, n, true, hidden);
+                if (join)
+                    mat.run(l.down, x, n, true, hidden, &part);
+                else
+                    mat.run(part, x + l.down.rows, n, true, hidden);
                 check(cudaEventRecord(res.consumed[i + 1], s));
             }
             // DeepStack adds a distinct vision feature after each of the first three layers.

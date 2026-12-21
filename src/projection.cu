@@ -1,6 +1,7 @@
 // The K-block formats, dequantizers and dp4a primitives come from the pinned
 // ggml CUDA headers. Decode kernels specialize each supported matrix width.
 #include "projection.h"
+#include <algorithm>
 #include <math_constants.h>
 #include <ggml-cuda/vecdotq.cuh>
 #include <ggml-cuda/dequantize.cuh>
@@ -215,8 +216,11 @@ void Projection::prepare(const float *x, int width, int n) {
         cast16<<<width * n / 256, 256, 0, stream>>>(x, (half *)quant);
 }
 
-void Projection::run(const Matrix &m, float *y, int n, bool add, int stride) {
-    if (!stride) stride = m.rows;
+void Projection::run(const Matrix &m, float *y, int n, bool add, int stride, const Matrix *tail) {
+    if (tail && (n <= verify_max || tail->width != m.width || tail->type != m.type))
+        throw std::logic_error("Invalid prefill matrix tail");
+    const int total_rows = m.rows + (tail ? tail->rows : 0);
+    if (!stride) stride = total_rows;
     if (n <= verify_max) {
         auto run_typed = [&]<ggml_type T>() {
             const auto *x = static_cast<const block_q8_1 *>(quant);
@@ -245,23 +249,32 @@ void Projection::run(const Matrix &m, float *y, int n, bool add, int stride) {
     const int k = m.width;
     const int chunk = tile_bytes / (2 * k) / 32 * 32;
     if (!chunk) throw std::logic_error("missing prefill workspace");
-    for (int i = 0; i < m.rows; i += chunk) {
-        int rows = std::min(chunk, m.rows - i);
-        const void *ptr = (const char *)m.data + i * ggml_row_size(m.type, k);
+    const auto row_bytes = ggml_row_size(m.type, k);
+    auto unpack = [&](const Matrix &part, int offset, int rows, half *dst) {
+        const void *ptr = static_cast<const char *>(part.data) + offset * row_bytes;
         int blocks = rows * k / 256;
         switch (m.type) {
         case GGML_TYPE_Q4_K:
-            expand<GGML_TYPE_Q4_K><<<blocks, 32, 0, stream>>>(ptr, (half *)tile);
+            expand<GGML_TYPE_Q4_K><<<blocks, 32, 0, stream>>>(ptr, dst);
             break;
         case GGML_TYPE_Q5_K:
-            expand<GGML_TYPE_Q5_K><<<blocks, 64, 0, stream>>>(ptr, (half *)tile);
+            expand<GGML_TYPE_Q5_K><<<blocks, 64, 0, stream>>>(ptr, dst);
             break;
         case GGML_TYPE_Q6_K:
-            expand<GGML_TYPE_Q6_K><<<blocks, 64, 0, stream>>>(ptr, (half *)tile);
+            expand<GGML_TYPE_Q6_K><<<blocks, 64, 0, stream>>>(ptr, dst);
             break;
         default:
             throw std::logic_error("bad projection type");
         }
+    };
+    // cuBLAS may choose a different reduction order for different output
+    // dimensions. Preserve the same tile boundaries even when a weight is split.
+    for (int i = 0; i < total_rows; i += chunk) {
+        const int rows = std::min(chunk, total_rows - i);
+        const int prefix = std::clamp(m.rows - i, 0, rows);
+        auto *dst = static_cast<half *>(tile);
+        if (prefix) unpack(m, i, prefix, dst);
+        if (prefix < rows) unpack(*tail, i + prefix - m.rows, rows - prefix, dst + prefix * k);
         const float one = 1, beta = add ? 1 : 0;
         check(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, k, &one, tile, CUDA_R_16F, k, quant, CUDA_R_16F,
                            k, &beta, y + i, CUDA_R_32F, stride, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));

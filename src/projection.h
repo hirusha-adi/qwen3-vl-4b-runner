@@ -28,7 +28,8 @@ struct Projection {
     void prepare(const float *x, int width, int n);
     // Write Q8_1 directly for decode and draft verification. Only prefill uses norm.
     void norm_prepare(const float *x, const float *scale, float *norm, int n);
-    void run(const Matrix &m, float *y, int n, bool add = false, int stride = 0);
+    // Prefill can assemble one logical matrix from a resident prefix and a streamed tail.
+    void run(const Matrix &m, float *y, int n, bool add = false, int stride = 0, const Matrix *tail = nullptr);
     void ffn(const Matrix &gate, const Matrix &up, float *y, float *tmp, int n);
 };
 void rms(const float *x, const float *scale, float *out, int n, int width, cudaStream_t stream);
