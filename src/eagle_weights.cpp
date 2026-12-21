@@ -1,5 +1,9 @@
 #include "eagle_weights.h"
+#ifdef QVL_OPENSSL
+#include <openssl/evp.h>
+#else
 #include <hash/hash.h>
+#endif
 #include <nlohmann/json.hpp>
 
 #include <bit>
@@ -77,7 +81,21 @@ EagleWeights::EagleWeights(const std::string &path) {
         tokens.push_back(id);
     }
     if (tokens.size() != draft_vocab) throw std::runtime_error("Incomplete EAGLE-3 token mapping");
-    if (hash_sha256_hex(data.get(), file_bytes) != sha256) throw std::runtime_error("EAGLE-3 checksum mismatch");
+#ifdef QVL_OPENSSL
+    unsigned char digest[32];
+    unsigned int size = 0;
+    if (EVP_Digest(data.get(), file_bytes, digest, &size, EVP_sha256(), nullptr) != 1 || size != sizeof(digest))
+        throw std::runtime_error("Cannot calculate EAGLE-3 checksum");
+    constexpr char hex[] = "0123456789abcdef";
+    std::string actual;
+    for (unsigned char byte : digest) {
+        actual += hex[byte >> 4];
+        actual += hex[byte & 15];
+    }
+#else
+    const auto actual = hash_sha256_hex(data.get(), file_bytes);
+#endif
+    if (actual != sha256) throw std::runtime_error("EAGLE-3 checksum mismatch");
 }
 
 const uint16_t *EagleWeights::get(const std::string &name) const {
