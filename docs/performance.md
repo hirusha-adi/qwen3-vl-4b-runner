@@ -4,6 +4,8 @@ Measured on 21 December 2026 on a shared 8 GB GeForce RTX 5060 (SM 120, 145 W li
 
 The [Python worker benchmarks](worker-performance.md) cover process reuse, text and image latency, constrained JSON, creative sampling, cancellation and memory pressure. They include [per-request results](worker-measurements.csv) for 1,024- and 2,048-token contexts. The one-shot CLI comparisons below use their own timing conventions.
 
+See the [context growth benchmarks](overflow.md) for requests that exceed the initial KV allocation, including repeated CPU offload tests and the optional predictor fallback.
+
 ## Adaptive generation on the original model
 
 **All six median decode rates exceeded 180 tokens/s.** The slowest median was 189.93 on an explanation of how the ocean affects inland weather. Of the 18 accelerated trials, 17 exceeded 180. One rename run slowed down during both prefill and decode. That run is included. The test did not log its weight placement, so the exact cause is unknown.

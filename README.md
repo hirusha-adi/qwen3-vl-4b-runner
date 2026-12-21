@@ -49,7 +49,9 @@ with Worker("--fast") as worker:
 
 Omit `--fast` to run without the helper. Each request starts with an empty conversation and KV history. The default temperature is zero. See the [JSON Lines protocol](docs/stdio.md) for constrained JSON, token counts, timings, cancellation and error handling.
 
-On the shared RTX 5060, the warm worker returned complete answers **2.77× to 5.30× faster** than starting the CLI for each tested request. With `--fast -c 1024`, constrained text JSON took 198 ms and image JSON took 3.24 s. The projector ran on the CPU. At the default 2,048-token context, the fast worker moved some weights into system RAM and ordinary mode was faster on prose. See the [worker benchmarks](docs/worker-performance.md) for sampling rates, memory use and reproduction commands.
+On the shared RTX 5060, the warm worker returned complete answers **2.77× to 5.30× faster** than starting the CLI for each tested request. See the [worker benchmarks](docs/worker-performance.md) for latency and the [cache overflow measurements](docs/overflow.md) for speeds after the initial cache fills.
+
+The worker grows its context automatically. The 3,072-row C++ test reached a median 131.33 decode tokens/s with a 512 MiB desktop reserve and 98.04 with a 608 MiB reserve. Throughput depends on available memory. `Worker("--fast")` starts at 1,024 rows. Larger requests use spare GPU memory and then system RAM, preserving the model's FP16 cache. For example, pass `max_tokens=1536` for up to 1,536 generated tokens. The worker keeps `max_tokens` as your stop limit.
 
 ## Download
 
@@ -104,7 +106,7 @@ The default projector path is `models/mmproj-F16.gguf`. Override it with `--mmpr
 Qwen3-VL-4B-Instruct has 4.02 billion parameters in the language GGUF. Its 36 full-attention layers have 32 query heads and eight key/value heads. The image path adds three stages of DeepStack features from the F16 projector. The vocabulary projection shares weights with the input embedding table. The runner keeps a copy in RAM to dequantize just the selected input rows, and places the output projection on the GPU when space permits.
 
 - `--fast` uses about 221 MiB of GPU memory for the helper’s matrices, plus a separate 4 KiB per token and temporary buffers. It targets 320 MiB of free VRAM. Ordinary mode targets 640 MiB. Use `--reserve N` or `--vram-headroom N` to set either target. When weights spill to RAM, qvl stages vocabulary rows on the GPU to keep the output arithmetic consistent. It exits if it cannot reclaim enough VRAM for the reserve.
-- The one-shot CLI fits the context to the input and requested output automatically. The worker defaults to 2,048 tokens. `--ctx` sets a fixed capacity up to 262,144. Long prompts can move entire cache layers to host RAM and reduce throughput. The cache precision stays at FP16. `--kv 16` is accepted for compatibility.
+- `--ctx` sets the initial cache size. The worker starts at 1,024 tokens with `--fast` and 2,048 otherwise. `--ctx-limit` sets a hard cap up to 262,144. To reserve more VRAM for other apps, `--kv-offload` keeps growth of the target cache in RAM. Long contexts can reduce throughput. The cache precision stays at FP16.
 - `--draft 7` verifies up to seven proposed tokens per step. This helps most with repeated formatting and code edits. It is off by default. A mismatch retains only the verified prefix.
 
 | Context capacity | FP16 cache across 36 layers |
@@ -122,6 +124,7 @@ These figures exclude weights, workspace and the image encoder. The maximum cont
 python3 tests/integration.py
 python3 tests/stdio.py
 python3 tests/stdio.py --fast
+python3 tests/overflow.py --fast
 python3 tests/long_context.py
 python3 tests/workloads.py --repeats 5
 python3 tests/workloads.py --fast --repeats 3

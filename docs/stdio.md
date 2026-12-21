@@ -63,7 +63,23 @@ Start `./build/bin/qvl --stdio --fast -c 2048 -n 128` from the repository root. 
 
 Omit unused fields. Unknown fields, invalid types and malformed input return errors. A malformed line or invalid ID gives `id: null`. A startup failure such as an unreadable language model exits with a diagnostic on stderr. A missing projector affects image requests only.
 
-The worker allocates a fixed context at startup, defaulting to 2,048 rows. The input token count plus `max_tokens` minus one must fit. Increase `-c` up to 262144 when starting the worker for larger requests. Oversized requests return an error without truncating the prompt or resizing the image to fit. The one-shot CLI still sizes its context automatically.
+### Context growth and output limits
+
+The worker initially reserves 1,024 KV rows with `--fast` and 2,048 otherwise. `-c` sets the starting size. If a request needs more space, qvl grows the cache before processing the prompt. It uses available GPU memory first, then stages FP16 cache layers from system RAM. This also works with image requests. The language model remains loaded.
+
+```python
+from tools.qvl_worker import Worker
+
+with Worker("--fast", "-c", "1024", "--ctx-limit", "4096") as worker:
+    result = worker.generate("long", "Write a detailed beginner's guide to tides.",
+                             max_tokens=1536)
+    print(result["finish_reason"], result["output_tokens"])
+```
+
+- The number of rows required for a request is `input_tokens + max_tokens - 1`. It includes the full output budget even if the model stops early. Visual rows, template markers and schema instructions count towards the input.
+- `--ctx-limit` sets a hard ceiling up to 262,144 rows, the default maximum. To keep the previous fixed-capacity behavior, set `-c` and `--ctx-limit` to the same value. A request beyond the ceiling or available memory returns `error`. Prompts are never truncated to fit.
+- `max_tokens` is still an explicit output limit. A `length` reply means that the generation budget ran out. Increase `max_tokens` if you want a longer answer. Structured text stays empty on `length`.
+- With `--kv-offload`, the target cache can grow using system RAM and existing GPU allocations. Under heavy pressure `--fast` can also move its helper to RAM and use that GPU space for the cache. This can help leave VRAM for other applications. The default automatic placement is usually faster. Check stderr for `KV growth`, the number of GPU layers and the amount of RAM in use. See [overflow measurements](overflow.md) for the tested range.
 
 Use `-m`, `--mmproj`, `--eagle`, `--draft`, `--batch`, `--reserve` and `--no-graph` at startup as needed. Send prompts and images through the protocol. One-shot prompt, raw completion, benchmark and token or logits export flags are incompatible with `--stdio`.
 
@@ -128,6 +144,7 @@ Run `python3 tools/benchmark_worker.py --only worker --repeats 3 > /tmp/qvl.csv`
 ctest --test-dir build --output-on-failure
 python3 tests/stdio.py
 python3 tests/stdio.py --fast
+python3 tests/overflow.py --fast
 ```
 
 The [live tests](../tests/stdio.py) use the pinned llama.cpp image fixtures and the downloaded weights. They check text before and after different images, repeated OCR, structured image classification, seeded output, token limits, invalid input, cancellation and recovery. Use `--skip-vision` without the projector or `--build build-clean` for a different build. The [schema unit tests](../tests/test_schema.cpp) run without loading model weights.

@@ -4,7 +4,7 @@ Measured on 21 December 2026 with the shared 8 GB RTX 5060, Ryzen 7 5700X and th
 
 ## Reusing the model
 
-At the worker's default 2,048-token context, **keeping the process open cut wait times by 2.77× to 5.30×** compared with launching the corresponding CLI command for each request. The model produced the same output bytes on each matched workload.
+At the original 2,048-token context, **keeping the process open cut wait times by 2.77× to 5.30×** compared with launching the corresponding CLI command for each request. The model produced the same output bytes on each matched workload.
 
 | Workload | Mode | CLI tok/s | Worker tok/s | CLI wait | Warm worker wait | Speedup |
 |---|---|---:|---:|---:|---:|---:|
@@ -57,7 +57,7 @@ A separate run repeated the fast worker tests with `--context 1024` in the bench
 
 Cancellation took 4.46 ms. The CPU projector still accounted for 2.82 s of the 3.24 s image-to-JSON wait. Across all three worker configurations, the median difference between Python's warm request time and the worker's `total_ms` was 0.18 ms, excluding cancellation.
 
-Use the smaller context only when the full prompt, visual tokens and requested output fit. Check `mapped` in the startup log and `Updated placement` during use. If the helper pushes weights into system RAM, compare ordinary mode too. These trials changed neither model quantization nor cache precision.
+These benchmarks predate [automatic KV growth](overflow.md) and background sampling. The fast worker now starts with 1,024 rows, extends as needed and can stage cache layers from RAM. The benchmark tool still uses an explicit 2,048-row initial allocation for the original comparison.
 
 ### Reproduce the worker measurements
 

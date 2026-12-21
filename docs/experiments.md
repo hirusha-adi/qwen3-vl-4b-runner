@@ -2,6 +2,19 @@
 
 The [benchmark report](performance.md) covers end-user workloads. The [CSV](measurements.csv) contains individual trials. These tests ran on the same shared RTX 5060. Rates are median decode tokens per second unless labeled prefill. Small differences can disappear with changes in GPU load.
 
+## Automatic context growth
+
+The [overflow benchmarks](overflow.md) use requests that have already consumed the initial 1,024 rows before timed decoding starts. See the [raw samples](overflow-measurements.csv) for startup and warm trials.
+
+| Experiment | Observation on the shared RTX 5060 |
+|---|---|
+| Stage FP16 KV layers across a second CUDA stream | With 152 MiB of KV in RAM, 1,792 input tokens and 257 generated tokens, fast decode reached a median 130.54 tokens/s. Outputs matched the pre-sized worker. |
+| Prepare sampling noise concurrently with GPU work | On the seeded 0.75 story, ordinary decode went from 98.57 to 120.17 tokens/s. Forced offload went from 116.86 to 134.48. All 60 output digests matched the earlier run. |
+| Keep the predictor active while reserving 512 MiB for other programs | At 2,560 and 3,072 rows the transfers dominated. Medians fell to 75.53 and 57.32 tokens/s. |
+| Use the predictor's GPU allocation for KV above the 192 MiB spill threshold | The same two tests reached 104.72 and 101.36 tokens/s. The fallback is conditional because the helper improves throughput when the cache fits. |
+
+A follow-up stress test reached only 82.03 tokens/s with simultaneous weight and KV transfers. The worker now also caches frequently transferred weights in the predictor allocation and includes both kinds of traffic in the placement threshold. The [pressure trials](overflow.md#competing-weight-and-cache-transfers) show a remaining bandwidth limit at 3,072 rows with a 608 MiB desktop reserve.
+
 ## Persistent worker checks
 
 The [worker tests](../tests/stdio.py) exercise one live model through a pipe. These checks cover correctness and isolation. The [worker benchmarks](worker-performance.md) measure the same protocol from Python. The 2,048-token fast worker initially placed 190.1 MiB of decoder weights in system RAM. A separate 1,024-token run fit the decoder on the GPU and improved the median prose speed from 114.88 to 175.63 tokens/s. Output bytes matched across both runs. Desktop memory availability varied.
