@@ -178,6 +178,8 @@ struct Engine::Impl {
     float *features = nullptr;
     Projection mat{};
     std::array<Layer, blocks> layers{};
+    int gpu_caches = blocks;
+    char *cache_stage = nullptr;
     std::vector<char> embeddings;
     ggml_type emb_type;
     const float *final_norm;
@@ -233,11 +235,16 @@ struct Engine::Impl {
         emb_cpu = (float *)res.alloc(4 * batch * hidden, true);
         size_t cache_size = kv_bytes(cfg.context, cfg.kv);
         // Very large contexts can also spill complete attention layers.
-        int gpu_caches = blocks;
         void *caches = nullptr;
         for (; gpu_caches > 0; --gpu_caches) {
             if (available_vram() < reserve + cache_size * gpu_caches + 64 * MiB) continue;
             if ((caches = res.try_device(cache_size * gpu_caches))) break;
+        }
+        // Large prompt tiles repeatedly read the same prefix. Reserve one
+        // shared device slot so spilled layers cross PCIe once per chunk.
+        if (gpu_caches > 0 && gpu_caches < blocks && batch > verify_max) {
+            --gpu_caches;
+            cache_stage = static_cast<char *>(caches) + gpu_caches * cache_size;
         }
         auto *host_caches =
             gpu_caches < blocks ? (char *)res.alloc(cache_size * (blocks - gpu_caches), true) : nullptr;
@@ -454,6 +461,18 @@ struct Engine::Impl {
         rope_offset = 0;
         saved = -1;
     }
+    void transfer_cache(void *host, int first, int count, bool upload) {
+        if (!count) return;
+        // The FP16 layout consists of one plane per key or value head.
+        static_assert(Config::kv == 16);
+        constexpr size_t planes = 2 * kv_width / head_dim;
+        constexpr size_t row = head_dim * sizeof(uint16_t);
+        const size_t pitch = cfg.context * row;
+        char *ram = static_cast<char *>(host) + first * row;
+        char *gpu = cache_stage + first * row;
+        check(cudaMemcpy2DAsync(upload ? gpu : ram, pitch, upload ? ram : gpu, pitch, count * row, planes,
+                                upload ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost, s));
+    }
     void forward(int n, int outputs, bool image = false) {
         if (res.copies) check(cudaEventRecord(res.consumed[0], s));
         for (int i = 0; i < blocks; i++) {
@@ -473,8 +492,14 @@ struct Engine::Impl {
             if (!cache_only) mat.run(l.q, a, n);
             mat.run(l.k, b, n);
             mat.run(l.v, c, n);
-            attention(cache_only ? nullptr : a, b, c, l.qn, l.kn, l.cache, cfg.context, cfg.kv, dev_pos, work,
-                      cache_only ? nullptr : mix, n, s, rope_offset, image ? image_pos : nullptr);
+            // Graph replay uses the device position and always accesses the
+            // authoritative cache directly. Only uncaptured prefill stages KV.
+            const bool stage = cache_stage && i >= gpu_caches && n > verify_max && !cache_only;
+            if (stage) transfer_cache(l.cache, 0, pos, true);
+            attention(cache_only ? nullptr : a, b, c, l.qn, l.kn, stage ? cache_stage : l.cache, cfg.context,
+                      cfg.kv, dev_pos, work, cache_only ? nullptr : mix, n, s, rope_offset,
+                      image ? image_pos : nullptr);
+            if (stage) transfer_cache(l.cache, pos, n, false);
             if (cache_only) break;
             mat.prepare(mix, l.proj.width, n);
             mat.run(l.proj, x, n, true);
