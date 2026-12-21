@@ -6,7 +6,7 @@ if [[ -x /usr/bin/g++-15 && -z "${CXX:-}" ]]; then
 fi
 dir="${BUILD_DIR:-build}"
 cmake -S . -B "$dir" -G Ninja -DCMAKE_BUILD_TYPE=Release "$@"
-cmake --build "$dir" --parallel "${JOBS:-8}" --target qvl test_attention test_projection
+cmake --build "$dir" --parallel "${JOBS:-8}" --target qvl test_attention test_projection test_schema
 if [[ "${REFERENCE:-0}" == 1 ]]; then
     cmake --build "$dir" --parallel "${JOBS:-8}" --target qvl-ref llama-bench
 fi
