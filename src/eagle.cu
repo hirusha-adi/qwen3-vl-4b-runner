@@ -16,9 +16,7 @@ constexpr int H = 2560, Q = 4096, K = 1024, F = 9728, V = 32000;
 
 struct Storage {
     std::vector<void *> buffers;
-    cublasHandle_t blas = nullptr;
     ~Storage() {
-        if (blas) cublasDestroy(blas);
         for (auto p : buffers) cudaFree(p);
     }
     template <class T> T *allocate(size_t count, const void *host = nullptr) {
@@ -30,19 +28,11 @@ struct Storage {
     }
 };
 
-__global__ void convert(const float *x, BF *y) {
-    int i = blockIdx.x * 256 + threadIdx.x;
-    y[i] = __float2bfloat16(x[i]);
-}
 // Q8 is local to the proposal model. Groups of 32 contiguous elements share
 // a symmetric scale. Separate arrays keep every int4 load naturally aligned.
 struct Q8 {
     int8_t *data;
     half *scale;
-};
-struct DraftMatrix {
-    Q8 q8;
-    BF *bulk; // Only FC, K and V see long prefill batches.
 };
 Q8 allocate_q8(Storage &mem, size_t count) { return {mem.allocate<int8_t>(count), mem.allocate<half>(count / 32)}; }
 template <typename T> __global__ void quantize(const T *x, Q8 dst, int offset = 0) {
@@ -147,11 +137,10 @@ struct Eagle::Impl {
     cudaStream_t s;
     int capacity;
     std::vector<int> tokens;
-    DraftMatrix fc, q, k, v, o, gate, up, down, head;
+    Q8 fc, q, k, v, o, gate, up, down, head;
     Q8 act;
     const float *in_norm, *hidden_norm, *post_norm, *final_norm;
     float *features, *emb, *states, *a, *b, *in, *query, *key, *value, *mix, *scores, *work, *rec;
-    BF *packed = nullptr;
     int *position, *ids;
     void *cache;
     int pending = -1, predicted = -1;
@@ -163,22 +152,15 @@ struct Eagle::Impl {
         constexpr size_t chunk = 4 * 1024 * 1024;
         Storage scratch;
         auto *stage = scratch.allocate<BF>(chunk);
-        auto matrix = [&](const char *name, size_t count, bool bulk = false) {
+        auto matrix = [&](const char *name, size_t count) {
             auto packed_w = allocate_q8(mem, count);
             const auto *src = model.get(name);
-            BF *full = nullptr;
-            if (bulk && batch > 8) {
-                full = mem.allocate<BF>(count);
-                check(cudaMemcpyAsync(full, src, count * sizeof(BF), cudaMemcpyHostToDevice, s));
-                quantize<<<count / 256, 256, 0, s>>>(full, packed_w);
-            } else {
-                for (size_t off = 0; off < count; off += chunk) {
-                    const size_t n = std::min(chunk, count - off);
-                    check(cudaMemcpyAsync(stage, src + off, n * sizeof(BF), cudaMemcpyHostToDevice, s));
-                    quantize<<<n / 256, 256, 0, s>>>(stage, packed_w, int(off));
-                }
+            for (size_t off = 0; off < count; off += chunk) {
+                const size_t n = std::min(chunk, count - off);
+                check(cudaMemcpyAsync(stage, src + off, n * sizeof(BF), cudaMemcpyHostToDevice, s));
+                quantize<<<n / 256, 256, 0, s>>>(stage, packed_w, int(off));
             }
-            return DraftMatrix{packed_w, full};
+            return packed_w;
         };
         auto norm = [&](const char *name) {
             const auto *src = model.get(name);
@@ -186,10 +168,10 @@ struct Eagle::Impl {
             for (int i = 0; i < H; ++i) f[i] = std::bit_cast<float>(uint32_t(src[i]) << 16);
             return mem.allocate<float>(H, f.data());
         };
-        fc = matrix("fc.weight", 3 * H * H, true);
+        fc = matrix("fc.weight", 3 * H * H);
         q = matrix("midlayer.self_attn.q_proj.weight", 2 * H * Q);
-        k = matrix("midlayer.self_attn.k_proj.weight", 2 * H * K, true);
-        v = matrix("midlayer.self_attn.v_proj.weight", 2 * H * K, true);
+        k = matrix("midlayer.self_attn.k_proj.weight", 2 * H * K);
+        v = matrix("midlayer.self_attn.v_proj.weight", 2 * H * K);
         o = matrix("midlayer.self_attn.o_proj.weight", Q * H);
         gate = matrix("midlayer.mlp.gate_proj.weight", H * F);
         up = matrix("midlayer.mlp.up_proj.weight", H * F);
@@ -202,59 +184,48 @@ struct Eagle::Impl {
         final_norm = norm("norm.weight");
         features = mem.allocate<float>(batch * 3 * H);
         emb = mem.allocate<float>(batch * H);
-        states = mem.allocate<float>((batch + 1) * H);
+        // Process the helper in short tiles even for large target batches.
+        // The input capture above is the only scratch that scales with prefill.
+        constexpr int tile = verify_max;
+        states = mem.allocate<float>((tile + 1) * H);
         rec = mem.allocate<float>(H);
-        a = mem.allocate<float>(std::max(batch * H, F));
-        b = mem.allocate<float>(std::max(batch * H, F));
-        in = mem.allocate<float>(batch * 2 * H);
-        act = allocate_q8(mem, std::max(std::min(batch, 8) * 3 * H, F));
+        a = mem.allocate<float>(std::max(tile * H, F));
+        b = mem.allocate<float>(std::max(tile * H, F));
+        in = mem.allocate<float>(tile * 2 * H);
+        act = allocate_q8(mem, tile * 3 * H);
         query = mem.allocate<float>(Q);
-        key = mem.allocate<float>(batch * K);
-        value = mem.allocate<float>(batch * K);
+        key = mem.allocate<float>(tile * K);
+        value = mem.allocate<float>(tile * K);
         mix = mem.allocate<float>(Q);
         scores = mem.allocate<float>(V);
         work = mem.allocate<float>(attn_work_floats(ctx, 1));
         ids = mem.allocate<int>(257);
         position = mem.allocate<int>(1);
         cache = mem.allocate<char>(kv_bytes(ctx, 16));
-        if (batch > 8) {
-            packed = mem.allocate<BF>(batch * 3 * H);
-            check(cublasCreate(&mem.blas));
-            check(cublasSetStream(mem.blas, s));
-        }
+        check(cudaStreamSynchronize(s));
     }
-    void prepare(const float *x, int width, int n) {
-        if (n <= 8)
-            quantize<<<n * width / 256, 256, 0, s>>>(x, act);
-        else
-            convert<<<n * width / 256, 256, 0, s>>>(x, packed);
-    }
-    template <int Width> void mul(const DraftMatrix &w, float *y, int rows, int n, bool add = false) {
-        if (n == 1) return gemv<Width, 1><<<rows / 4, 128, 0, s>>>(w.q8, act, y, add);
+    void prepare(const float *x, int width, int n) { quantize<<<n * width / 256, 256, 0, s>>>(x, act); }
+    template <int Width> void mul(const Q8 &w, float *y, int rows, int n, bool add = false) {
+        if (n == 1) return gemv<Width, 1><<<rows / 4, 128, 0, s>>>(w, act, y, add);
         if constexpr (Width == 3 * H || Width == 2 * H) {
             switch (n) {
             case 2:
-                return gemv<Width, 2><<<rows / 4, 128, 0, s>>>(w.q8, act, y, add);
+                return gemv<Width, 2><<<rows / 4, 128, 0, s>>>(w, act, y, add);
             case 3:
-                return gemv<Width, 3><<<rows / 4, 128, 0, s>>>(w.q8, act, y, add);
+                return gemv<Width, 3><<<rows / 4, 128, 0, s>>>(w, act, y, add);
             case 4:
-                return gemv<Width, 4><<<rows / 4, 128, 0, s>>>(w.q8, act, y, add);
+                return gemv<Width, 4><<<rows / 4, 128, 0, s>>>(w, act, y, add);
             case 5:
-                return gemv<Width, 5><<<rows / 4, 128, 0, s>>>(w.q8, act, y, add);
+                return gemv<Width, 5><<<rows / 4, 128, 0, s>>>(w, act, y, add);
             case 6:
-                return gemv<Width, 6><<<rows / 4, 128, 0, s>>>(w.q8, act, y, add);
+                return gemv<Width, 6><<<rows / 4, 128, 0, s>>>(w, act, y, add);
             case 7:
-                return gemv<Width, 7><<<rows / 4, 128, 0, s>>>(w.q8, act, y, add);
+                return gemv<Width, 7><<<rows / 4, 128, 0, s>>>(w, act, y, add);
             case 8:
-                return gemv<Width, 8><<<rows / 4, 128, 0, s>>>(w.q8, act, y, add);
+                return gemv<Width, 8><<<rows / 4, 128, 0, s>>>(w, act, y, add);
             }
-            if (!w.bulk) throw std::logic_error("Missing BF16 draft prefill weights");
-            const float one = 1, beta = add ? 1 : 0;
-            check(cublasGemmEx(mem.blas, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, Width, &one, w.bulk, CUDA_R_16BF, Width,
-                               packed, CUDA_R_16BF, Width, &beta, y, CUDA_R_32F, rows, CUBLAS_COMPUTE_32F,
-                               CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-        } else
-            throw std::logic_error("Unexpected batched draft projection");
+        }
+        throw std::logic_error("Unexpected draft projection width");
     }
     void attend(int pos, const float *input, const float *state, int n, bool output) {
         rms(input, in_norm, a, n, H, s);
@@ -271,14 +242,18 @@ struct Eagle::Impl {
     // Only materialize the kept prefix, after any rejected target rows have been discarded.
     void settle(int pos) {
         if (pending < 0) return;
-        const int n = pos - pending;
-        if (n < 1) throw std::logic_error("Missing target prefix");
-        prepare(features, 3 * H, n);
-        mul<3 * H>(fc, states + H, H, n);
-        // The first predicted row was built from the real anchor and real features.
-        const int skip = int(pending == 0 || pending == predicted);
-        if (n > skip) attend(pending + skip - 1, emb + skip * H, states + skip * H, n - skip, false);
-        check(cudaMemcpyAsync(states, states + n * H, H * sizeof(float), cudaMemcpyDeviceToDevice, s));
+        if (pos <= pending) throw std::logic_error("Missing target prefix");
+        for (int offset = 0; offset < pos - pending; offset += verify_max) {
+            const int start = pending + offset;
+            const int n = std::min(verify_max, pos - start);
+            prepare(features + offset * 3 * H, 3 * H, n);
+            mul<3 * H>(fc, states + H, H, n);
+            // A predicted anchor already has a valid cache row. Keep the final
+            // real feature as the previous state for the next tile.
+            const int skip = int(start == 0 || start == predicted);
+            if (n > skip) attend(start + skip - 1, emb + (offset + skip) * H, states + skip * H, n - skip, false);
+            check(cudaMemcpyAsync(states, states + n * H, H * sizeof(float), cudaMemcpyDeviceToDevice, s));
+        }
         pending = -1;
     }
     int predict(int pos, int step, const float *embedding) {
@@ -293,7 +268,7 @@ struct Eagle::Impl {
         mul<Q>(o, rec, H, 1, true);
         rms(rec, post_norm, in, 1, H, s);
         prepare(in, H, 1);
-        gemv<H, 1, true><<<F / 4, 128, 0, s>>>(gate.q8, act, a, false, up.q8);
+        gemv<H, 1, true><<<F / 4, 128, 0, s>>>(gate, act, a, false, up);
         prepare(a, F, 1);
         mul<F>(down, rec, H, 1, true);
         rms(rec, final_norm, in, 1, H, s);

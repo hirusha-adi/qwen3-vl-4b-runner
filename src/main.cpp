@@ -35,10 +35,10 @@ void usage() {
   -f, --file PATH     read prompt from disk
   -n, --tokens N      max output tokens (default 128)
   --raw               complete text without the Qwen chat template
-  -c, --ctx N         context capacity (auto-sized with --fast, otherwise at least 4096)
+  -c, --ctx N         context capacity (default prompt + requested output)
   --kv 16             FP16 key and value cache (always enabled)
   --batch N           prompt chunk size 1..512 (default adaptive)
-  --reserve N         keep N MiB available for other apps (default 640)
+  --reserve N         free VRAM target in MiB (640, or 320 with --fast)
   --vram-headroom N   alias for --reserve
   --draft N           maximum proposed tokens per step (0..7, default 0)
   --fast              adaptive verified drafting with models/eagle3/model.safetensors
@@ -52,7 +52,7 @@ void usage() {
 }
 Options parse(int argc, char **argv) {
     Options o;
-    bool explicit_draft = false;
+    bool explicit_draft = false, explicit_reserve = false;
     for (int i = 1; i < argc; ++i) {
         std::string opt = argv[i];
         auto next = [&] {
@@ -103,9 +103,10 @@ Options parse(int argc, char **argv) {
         } else if (opt == "--batch") {
             o.cfg.batch = number(1, 512);
             o.fixed_batch = true;
-        } else if (opt == "--reserve" || opt == "--vram-headroom")
+        } else if (opt == "--reserve" || opt == "--vram-headroom") {
+            explicit_reserve = true;
             o.cfg.reserve = number(0, 8192);
-        else if (opt == "--fast")
+        } else if (opt == "--fast")
             o.cfg.fast = true;
         else if (opt == "--eagle")
             o.cfg.eagle = next();
@@ -122,6 +123,7 @@ Options parse(int argc, char **argv) {
             throw std::runtime_error("Unknown option " + opt);
     }
     if (o.cfg.fast) {
+        if (!explicit_reserve) o.cfg.reserve = 320;
         if (!explicit_draft) {
             if (o.fixed_batch && o.cfg.batch < 2) throw std::runtime_error("--fast requires --batch >= 2");
             o.cfg.draft = std::min(7, o.cfg.batch - 1);
@@ -301,8 +303,7 @@ int main(int argc, char **argv) try {
     }
     const size_t prompt_size = prefix.size() + image.positions.size() / 3 + prompt.size();
     const auto required = prompt_size + o.count - 1;
-    if (!o.explicit_context && required <= 262144)
-        o.cfg.context = o.cfg.fast ? int(required) : std::max(o.cfg.context, int(required));
+    if (!o.explicit_context && required <= 262144) o.cfg.context = int(required);
     if (required > size_t(o.cfg.context)) throw std::runtime_error("Prompt plus output exceeds the context");
     if (!o.fixed_batch) o.cfg.batch = prompt_size <= 64 ? 8 : std::min<int>(512, prompt_size);
     if (o.cfg.draft && o.cfg.batch < o.cfg.draft + 1)
