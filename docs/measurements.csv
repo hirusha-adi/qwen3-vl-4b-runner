@@ -368,3 +368,43 @@ complete,stations draft 7,69,578,2,410.8,201.44,217,446
 complete,stations draft 7,69,578,3,457.1,202.78,217,446
 complete,stations draft 7,69,578,4,449.2,203.48,217,446
 complete,stations draft 7,69,578,5,406.0,201.74,217,446
+FP16 complete,headline draft 0,393,115,1,1293.8,137.54,0,0
+FP16 complete,headline draft 0,393,115,2,1441.5,141.69,0,0
+FP16 complete,headline draft 0,393,115,3,1524.8,140.85,0,0
+FP16 complete,headline draft 0,393,115,4,1518.6,138.88,0,0
+FP16 complete,headline draft 0,393,115,5,1528.8,139.25,0,0
+FP16 complete,headline draft 7,393,115,1,1472.7,199.02,43,72
+FP16 complete,headline draft 7,393,115,2,1515.8,188.84,43,72
+FP16 complete,headline draft 7,393,115,3,1439.8,185.17,43,72
+FP16 complete,headline draft 7,393,115,4,1485.4,194.67,43,72
+FP16 complete,headline draft 7,393,115,5,1502.6,198.94,43,72
+FP16 complete,rename draft 0,283,242,1,1448.3,140.99,0,0
+FP16 complete,rename draft 0,283,242,2,1468.3,138.79,0,0
+FP16 complete,rename draft 0,283,242,3,1497.1,137.55,0,0
+FP16 complete,rename draft 0,283,242,4,1541.6,139.99,0,0
+FP16 complete,rename draft 0,283,242,5,1495.8,139.95,0,0
+FP16 complete,rename draft 7,283,242,1,1451.8,360.28,184,222
+FP16 complete,rename draft 7,283,242,2,1475.7,356.46,184,222
+FP16 complete,rename draft 7,283,242,3,1447.1,357.72,184,222
+FP16 complete,rename draft 7,283,242,4,1503.6,364.16,184,222
+FP16 complete,rename draft 7,283,242,5,1425.6,362.34,184,222
+FP16 complete,stations draft 0,69,578,1,404.0,139.41,0,0
+FP16 complete,stations draft 0,69,578,2,432.0,141.42,0,0
+FP16 complete,stations draft 0,69,578,3,443.1,140.10,0,0
+FP16 complete,stations draft 0,69,578,4,433.6,141.65,0,0
+FP16 complete,stations draft 0,69,578,5,419.3,140.82,0,0
+FP16 complete,stations draft 7,69,578,1,424.8,193.41,217,448
+FP16 complete,stations draft 7,69,578,2,440.9,192.34,217,448
+FP16 complete,stations draft 7,69,578,3,438.9,193.53,217,448
+FP16 complete,stations draft 7,69,578,4,431.6,191.87,217,448
+FP16 complete,stations draft 7,69,578,5,421.4,192.54,217,448
+FP16 matched,qvl,512,128,1,3142.2,140.22,0,0
+FP16 matched,qvl,512,128,2,3155.4,139.39,0,0
+FP16 matched,qvl,512,128,3,3054.3,137.02,0,0
+FP16 matched,qvl,512,128,4,3122.6,139.19,0,0
+FP16 matched,qvl,512,128,5,3105.8,137.97,0,0
+FP16 matched,llama.cpp,512,128,1,5645.0,123.62,,
+FP16 matched,llama.cpp,512,128,2,5630.0,122.85,,
+FP16 matched,llama.cpp,512,128,3,5555.1,123.56,,
+FP16 matched,llama.cpp,512,128,4,5609.3,123.98,,
+FP16 matched,llama.cpp,512,128,5,5646.9,121.58,,

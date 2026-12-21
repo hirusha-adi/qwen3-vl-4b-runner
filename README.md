@@ -2,26 +2,28 @@
 
 The default model is [Unsloth Qwen3-VL-4B-Instruct Q4_K_M](https://huggingface.co/unsloth/Qwen3-VL-4B-Instruct-GGUF/tree/main). The `qvl` executable runs one text or image prompt at a time with greedy decoding on a shared GPU. It uses a custom C++20 and CUDA forward pass in [src/engine.cpp](src/engine.cpp). For [image prompts](#image-prompts), add the matching F16 projector. See [the architecture guide](docs/architecture.md) for the model dimensions, image processing and CUDA kernels.
 
-On a shared **RTX 5060 8 GB**, qvl decoded at **200.98 tokens/s** while extracting a newspaper headline into JSON. The model read all six words and their positions correctly in each run. Here are median decode rates from five complete responses per mode with the original Q4_K_M weights and `--kv 8`.
+The runner uses the original GGUF and an **FP16 key/value cache**. The published Q4_K_M weights are already quantized. qvl does not requantize them. It rejects legacy compact copies and reduced-precision cache settings.
 
-| Workload | Without drafting | With `--draft 7` |
+Drafting is optional. It reuses earlier token sequences as proposals, then verifies them with the same arithmetic as greedy decoding. The [workload tests](tests/workloads.py) require the entire response to match the undrafted bytes. Other engines, GPU builds and prefill settings can still produce different answers.
+
+On a shared **RTX 5060 8 GB**, all 30 responses passed validation. Each result below is the median decode rate in tokens/s across five complete generations with the original Q4_K_M and FP16 cache.
+
+| Workload | Greedy | Greedy with `--draft 7` |
 |---|---:|---:|
-| Headline from an image | 136.62 | 200.98 |
-| Ten JSON records | 141.06 | 202.78 |
-| Exact Python rename | 142.08 | 404.74 |
+| Headline from an image, returned as JSON | 139.25 | **194.67** |
+| Ten JSON records | 140.82 | **192.54** |
+| Exact Python rename | 139.95 | **360.28** |
 
-These rates exclude model loading, image encoding and prefill. Drafting helps when the output reuses token patterns. It can change answers, so it is off by default. On ordinary prose the runner reached 139.28 tokens/s without drafting and 142.24 with it. A drafted coding test with INT4 cache fell into a repetition loop. Use `--kv 8` for drafting.
+Decode timing excludes model loading, image encoding and prompt processing. Repeated structures help drafting. Rates above 180 are workload-dependent. On a separate 512-token coding prompt, ordinary qvl reached 139.19 and llama.cpp reached 123.56 with FP16 cache. The previously measured Ollama tag reached 23.49 by its own counter with partial GPU offload.
 
-On a shared 512-token coding prompt, Ollama with partial GPU offload measured 23.49 tokens/s by its own counter. Fully GPU-resident llama.cpp measured 122.57 and qvl measured 138.26 with FP16 cache and no drafting in the same comparison. Upstream `llama-bench` measured 125.79 on synthetic input.
-
-See [benchmarks and reproduction](docs/performance.md), [optimization experiments](docs/experiments.md) and [individual trials](docs/measurements.csv).
+See [current measurements and reproduction](docs/performance.md), [optimization history](docs/experiments.md) and [individual trials](docs/measurements.csv).
 
 ## Run
 
 From the repository root, after building and downloading the model, run
 
 ```sh
-./build/bin/qvl -f tests/prompts/stations.txt --kv 8 --draft 7 -c 2048 -n 1024
+./build/bin/qvl -f tests/prompts/stations.txt --draft 7 -c 2048 -n 1024
 ./build/bin/qvl -p 'Explain why a sunset looks red.' -n 128
 ./build/bin/qvl -f my-long-prompt.txt -n 256
 printf 'The capital of France is' | ./build/bin/qvl --raw -n 8
@@ -31,7 +33,7 @@ The default is a single user message using the Instruct chat template. `--raw` c
 
 ## Download
 
-Use the Hugging Face CLI to download only the text model, about 2.5 GB. The model and any repacked weights stay in the ignored `models/` directory.
+Use the Hugging Face CLI to download only the text model, about 2.5 GB. The weights and projector stay in the ignored `models/` directory.
 
 ```sh
 hf download unsloth/Qwen3-VL-4B-Instruct-GGUF Qwen3-VL-4B-Instruct-Q4_K_M.gguf \
@@ -69,27 +71,18 @@ The default projector path is `models/mmproj-F16.gguf`. Override it with `--mmpr
 
 Qwen3-VL-4B-Instruct has 4.02 billion parameters in the language GGUF. Its 36 full-attention layers have 32 query heads and eight key/value heads. The image path adds three stages of DeepStack features from the F16 projector. The vocabulary projection shares weights with the input embedding table. The runner keeps a copy in RAM to dequantize just the selected input rows, and places the output projection on the GPU when space permits.
 
-- `--vram-headroom` targets 640 MiB of free VRAM by default. The runner can stream down-projection rows from RAM, offload output pages and split the vocabulary projection with eight CPU threads. `--gpu-head` keeps that computation on the GPU. Placement and rounding can affect near-tied predictions. The runner can exit if it cannot reclaim enough memory for the reserve.
-- The context starts at 4,096 tokens and grows to fit the prompt and output. `--ctx` sets a fixed capacity up to 262,144. The runner allocates the entire cache up front. Large contexts can push weights and cache layers into RAM. The table shows the combined cache size across all 36 layers, excluding weights and scratch space.
-- `--kv 4` is the default. Use `--kv 8` to reduce quantization error or `--kv 16` for FP16.
-- `--draft 7` proposes continuations from previously seen text and checks up to seven tokens in one pass. Rejected proposals rewind the cache position. This works best on repeated text. New prose may slow down. Batched arithmetic can round differently, so drafting can change the output. It is off by default.
+- `--vram-headroom` targets 640 MiB of free VRAM by default. When weights spill to RAM, qvl stages vocabulary rows on the GPU to keep the output arithmetic consistent. It exits if it cannot reclaim enough VRAM for the reserve.
+- The context starts at 4,096 tokens and grows to fit the prompt and output. `--ctx` sets a fixed capacity up to 262,144. Long prompts can move entire cache layers to host RAM and reduce throughput. The cache precision stays at FP16. `--kv 16` is accepted for compatibility.
+- `--draft 7` verifies up to seven proposed tokens per step. This helps most with repeated formatting and code edits. It is off by default. A mismatch retains only the verified prefix.
 
-| Context capacity | INT4 KV | INT8 KV | FP16 KV |
-|---:|---:|---:|---:|
-| 4,096 | 162 MiB | 306 MiB | 576 MiB |
-| 32,768 | 1,296 MiB | 2,448 MiB | 4,608 MiB |
-| 65,536 | 2,592 MiB | 4,896 MiB | 9,216 MiB |
+| Context capacity | FP16 cache across 36 layers |
+|---:|---:|
+| 4,096 | 576 MiB |
+| 32,768 | 4,608 MiB |
+| 65,536 | 9,216 MiB |
+| 262,144 | 36,864 MiB |
 
-The decode path uses CUDA Graphs, K-quant matrix-vector kernels, fused gate/up/SwiGLU, grouped-query attention and GPU argmax. Longer prompts use tiled dequantization and Tensor Core GEMM.
-
-### Optional compact copy
-
-`--compact` selects a separate lossy 4B repack. The packer refuses to overwrite an existing file and leaves the input unchanged. Requantizing can change answers. The `head` level changes both the input embeddings and output projection because the weights are shared. The `down` level also converts eligible FFN down projections. The `all` level converts all Q5_K and Q6_K tensors to Q4_K.
-
-```sh
-./build/bin/qvl-pack models/Qwen3-VL-4B-Instruct-Q4_K_M.gguf models/qwen3-vl-4b-compact.gguf --level all
-./build/bin/qvl --compact -p 'Write a small CSV reader in Python.' -n 256
-```
+These figures exclude weights, workspace and the image encoder. The maximum context is a model limit. Available memory can impose a smaller practical limit.
 
 ## Check correctness and speed
 
@@ -97,7 +90,7 @@ The decode path uses CUDA Graphs, K-quant matrix-vector kernels, fused gate/up/S
 python3 tests/integration.py
 python3 tests/long_context.py
 python3 tests/workloads.py --repeats 5
-./build/bin/qvl -f tests/prompts/fibonacci.txt -c 2048 -n 129 --kv 8 --draft 7 --bench 5
+./build/bin/qvl -f tests/prompts/fibonacci.txt -c 2048 -n 129 --draft 7 --bench 5
 ./build/bin/qvl -p 'Compute the Fibonacci sequence in C++ and print it.' -c 2048 --depth 512 -n 129 --bench 3
 ```
 
@@ -110,6 +103,6 @@ python3 tools/benchmark.py --kv 16 --repeats 5
 
 The CUDA tests exercise attention and packed projections. The integration test checks the Instruct template, raw token IDs, a repeated continuation and draft rejection. It also compares logits when `qvl-ref` is available. The long test asks for one fact embedded in a large archive. These are smoke tests. Retrieval at the maximum context has not been evaluated.
 
-For manual comparisons, save prompt IDs and FP32 logits with `--ids` and `--logits`. Pass the IDs to qvl-ref and compare both rows with `python3 tools/compare.py reference.f32 actual.f32`. Use `--kv 16` for a closer comparison with the CPU reference.
+For manual comparisons, save prompt IDs and FP32 logits with `--ids` and `--logits`. Pass the IDs to qvl-ref and compare both rows with `python3 tools/compare.py reference.f32 actual.f32`.
 
 `--bench` warms up, resets model state between runs and generates a fixed number of tokens even after an end marker. `--depth` truncates or cycles the tokenized input to the requested length. Prefill includes the first prediction. Decode excludes that first token, so `-n 129` measures 128 more tokens. Times exclude model loading and tokenization.
