@@ -48,12 +48,19 @@ struct Layer {
     Matrix streamed;
     size_t copy_bytes;
     void *cache;
+    bool host_cache = false;
 };
 
 // Keep all addresses stable for the lifetime of captured CUDA graphs.
 struct Resources {
     cudaStream_t stream = nullptr;
-    cudaStream_t copies = nullptr;
+    cudaStream_t copies = nullptr, kv_copies = nullptr;
+    cudaEvent_t kv_free = nullptr, kv_ready = nullptr;
+    void init_kv_copies() {
+        if (!kv_copies) check(cudaStreamCreateWithFlags(&kv_copies, cudaStreamNonBlocking));
+        if (!kv_free) check(cudaEventCreateWithFlags(&kv_free, cudaEventDisableTiming));
+        if (!kv_ready) check(cudaEventCreateWithFlags(&kv_ready, cudaEventDisableTiming));
+    }
     std::array<cudaEvent_t, blocks + 1> consumed{};
     std::array<cudaEvent_t, blocks> ready{};
     cublasHandle_t blas = nullptr;
@@ -72,6 +79,12 @@ struct Resources {
             for (auto event : consumed)
                 if (event) cudaEventDestroy(event);
         }
+        if (kv_copies) {
+            cudaStreamSynchronize(kv_copies);
+            cudaStreamDestroy(kv_copies);
+        }
+        if (kv_free) cudaEventDestroy(kv_free);
+        if (kv_ready) cudaEventDestroy(kv_ready);
         if (blas) cublasDestroy(blas);
         for (auto p : device) cudaFree(p);
         for (auto p : host) cudaFreeHost(p);
@@ -181,7 +194,15 @@ struct Engine::Impl {
     float *features = nullptr;
     Projection mat{};
     std::array<Layer, blocks> layers{};
+    const int initial_context;
     int gpu_caches = blocks;
+    int base_gpu_layers = 0;
+    char *base_gpu = nullptr, *base_ram = nullptr;
+    char *extra_gpu = nullptr, *extra_ram = nullptr;
+    void *helper_cache = nullptr;
+    bool helper_host = false;
+    std::array<int, blocks> host_layers{};
+    int graph_rows = 0;
     char *cache_stage = nullptr;
     std::vector<char> embeddings;
     ggml_type emb_type;
@@ -195,9 +216,10 @@ struct Engine::Impl {
     int *dev_pos, *dev_ids, *ids_cpu;
     size_t spilled = 0, resident = 0;
 
-    Impl(const std::string &path, Config config) : cfg(config) {
-        if (cfg.batch < 1 || cfg.batch > 512 || cfg.context < 1 || cfg.context > 262144 || cfg.reserve < 0 ||
-            cfg.draft < 0 || cfg.draft >= verify_max || cfg.batch <= cfg.draft)
+    Impl(const std::string &path, Config config) : cfg(config), initial_context(cfg.context) {
+        if (cfg.batch < 1 || cfg.batch > 512 || cfg.context < 1 || cfg.context > cfg.context_limit ||
+            cfg.context_limit > 262144 || cfg.reserve < 0 || cfg.draft < 0 || cfg.draft >= verify_max ||
+            cfg.batch <= cfg.draft)
             throw std::invalid_argument("Invalid engine configuration");
         // Leave additional room for lazy CUDA module and graph allocations.
         reserve = (size_t(cfg.reserve) + 64) * MiB;
@@ -231,7 +253,8 @@ struct Engine::Impl {
         c = floats(batch * kv_width);
         // Host-backed vocabulary rows also use this buffer, even for tiny contexts.
         const size_t stage_bytes = 1024 * ggml_row_size(GGML_TYPE_Q6_K, hidden);
-        work = floats(std::max(attn_work_floats(cfg.context, batch), stage_bytes / sizeof(float)));
+        // Split attention reaches its maximum scratch requirement at 1,024 rows.
+        work = floats(std::max(attn_work_floats(cfg.context_limit, batch), stage_bytes / sizeof(float)));
         logits = floats(vocab_size * rows);
         dev_pos = (int *)res.alloc(4);
         dev_ids = (int *)res.alloc(rows * 257 * 4);
@@ -249,14 +272,12 @@ struct Engine::Impl {
             if (available_vram() < reserve + cache_size * gpu_caches + 64 * MiB) continue;
             if ((caches = res.try_device(cache_size * gpu_caches))) break;
         }
-        // Large prompt tiles repeatedly read the same prefix. Reserve one
-        // shared device slot so spilled layers cross PCIe once per chunk.
-        if (gpu_caches > 0 && gpu_caches < blocks && batch > verify_max) {
-            --gpu_caches;
-            cache_stage = static_cast<char *>(caches) + gpu_caches * cache_size;
-        }
-        auto *host_caches =
-            gpu_caches < blocks ? (char *)res.alloc(cache_size * (blocks - gpu_caches), true) : nullptr;
+        base_gpu = static_cast<char *>(caches);
+        base_gpu_layers = gpu_caches;
+        const int stage_slots = gpu_caches > 0 && gpu_caches < blocks && batch > verify_max;
+        if (gpu_caches < blocks)
+            base_ram = static_cast<char *>(res.alloc(cache_size * (blocks - gpu_caches + stage_slots), true));
+        restore_cache();
         embeddings.resize(ggml_row_size(emb_type, hidden) * vocab_size);
         f.read(embeddings.data(), embeddings.size());
 
@@ -348,8 +369,6 @@ struct Engine::Impl {
             prefix = "blk." + std::to_string(i) + ".";
             l.pre = fp("attn_norm.weight", hidden);
             l.post = fp("ffn_norm.weight", hidden);
-            l.cache =
-                i < gpu_caches ? (char *)caches + i * cache_size : host_caches + (i - gpu_caches) * cache_size;
             l.q = weight("attn_q.weight", attention_width);
             l.k = weight("attn_k.weight", kv_width);
             l.v = weight("attn_v.weight", kv_width);
@@ -464,8 +483,90 @@ struct Engine::Impl {
             offset += m.rows;
         }
     }
-    void reset() {
+    // All cache pointers and the pitch change together, only between
+    // independent requests. Repartition the original allocation first, so
+    // growing does not require a second copy of the model or its entire KV.
+    void restore_cache() {
         if (eagle) eagle->reset();
+        if (extra_gpu) res.release(extra_gpu, false);
+        if (extra_ram) res.release(extra_ram, true);
+        if (helper_cache) res.release(helper_cache, helper_host);
+        extra_gpu = extra_ram = nullptr;
+        helper_cache = nullptr;
+        cfg.context = initial_context;
+        gpu_caches = base_gpu_layers;
+        const size_t bytes = kv_bytes(cfg.context, cfg.kv);
+        cache_stage = nullptr;
+        if (gpu_caches && gpu_caches < blocks && cfg.batch > verify_max) {
+            --gpu_caches;
+            cache_stage = base_gpu + gpu_caches * bytes;
+        }
+        for (int i = 0; i < blocks; ++i) {
+            auto &l = layers[i];
+            l.host_cache = i >= gpu_caches;
+            l.cache = l.host_cache ? base_ram + (i - gpu_caches) * bytes : base_gpu + i * bytes;
+            if (l.host_cache) host_layers[i - gpu_caches] = i;
+        }
+    }
+    void extend_cache(int capacity) {
+        const size_t bytes = kv_bytes(capacity, cfg.kv);
+        const size_t original = kv_bytes(initial_context, cfg.kv);
+        const int existing = int(base_gpu_layers * original / bytes);
+        const int mapped = int((blocks - gpu_caches) * original / bytes);
+        if (eagle) {
+            // The helper has just one layer. Keep it fast even when the
+            // target has to stage some of its layers from system RAM.
+            if (available_vram() >= reserve + bytes) helper_cache = res.try_device(bytes);
+            helper_host = !helper_cache;
+            if (helper_host) helper_cache = res.alloc(bytes, true);
+        }
+        const size_t free = available_vram();
+        const size_t spare = free > reserve && !cfg.kv_offload ? free - reserve : 0;
+        int extra = int(std::min<size_t>(blocks - existing, spare / bytes));
+        while (extra && !(extra_gpu = static_cast<char *>(res.try_device(extra * bytes)))) --extra;
+        gpu_caches = existing + extra;
+        auto slot = [&](int i) { return i < existing ? base_gpu + i * bytes : extra_gpu + (i - existing) * bytes; };
+        cache_stage = nullptr;
+        if (gpu_caches && gpu_caches < blocks) {
+            cache_stage = slot(--gpu_caches);
+            res.init_kv_copies();
+        }
+        const int host = blocks - gpu_caches;
+        if (host > mapped) extra_ram = static_cast<char *>(res.alloc((host - mapped) * bytes, true));
+        // Spread host layers evenly, allowing preceding GPU layers to
+        // overlap the transfer into a single reusable staging slot.
+        int h = 0;
+        for (int i = 0; i < blocks; ++i) {
+            auto &l = layers[i];
+            l.host_cache = (i + 1) * host / blocks > h;
+            if (l.host_cache) {
+                l.cache = h < mapped ? base_ram + h * bytes : extra_ram + (h - mapped) * bytes;
+                host_layers[h++] = i;
+            } else
+                l.cache = slot(i - h);
+        }
+        cfg.context = capacity;
+        std::fprintf(stderr, "KV growth %d -> %d rows, %d/%d layers on GPU, %.1f MiB in RAM, staging=%d\n",
+                     initial_context, capacity, gpu_caches, blocks, double(host * bytes) / MiB,
+                     int(bool(cache_stage)));
+    }
+    void reset(int required = 0) {
+        if (required < 0 || required > cfg.context_limit) throw std::invalid_argument("Context limit exceeded");
+        const int capacity = std::max(initial_context, required);
+        if (capacity != cfg.context) {
+            check(cudaStreamSynchronize(s));
+            res.clear_graphs();
+            restore_cache();
+            if (capacity > initial_context) {
+                try {
+                    extend_cache(capacity);
+                } catch (...) {
+                    restore_cache();
+                    throw;
+                }
+            }
+        }
+        if (eagle) eagle->reset(helper_cache, cfg.context);
         next_check = 0;
         output_rows = 0;
         forked = false;
@@ -485,7 +586,22 @@ struct Engine::Impl {
         check(cudaMemcpy2DAsync(upload ? gpu : ram, pitch, upload ? ram : gpu, pitch, count * row, planes,
                                 upload ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost, s));
     }
+    void prefetch_kv(int index) {
+        // Fork from the target stream (including the last branch promotion)
+        // and rejoin it immediately before the corresponding attention call.
+        check(cudaEventRecord(res.kv_free, s));
+        check(cudaStreamWaitEvent(res.kv_copies, res.kv_free));
+        const auto *src = layers[host_layers[index]].cache;
+        constexpr size_t row = head_dim * sizeof(uint16_t);
+        const size_t pitch = cfg.context * row;
+        check(cudaMemcpy2DAsync(cache_stage, pitch, src, pitch, graph_rows * row, 2 * kv_width / head_dim,
+                                cudaMemcpyHostToDevice, res.kv_copies));
+        check(cudaEventRecord(res.kv_ready, res.kv_copies));
+    }
     void forward(int n, int outputs, bool image = false, bool sibling = false) {
+        const bool pipeline = cfg.context > initial_context && cache_stage && outputs == n;
+        int staged = 0;
+        if (pipeline) prefetch_kv(staged);
         if (res.copies) check(cudaEventRecord(res.consumed[0], s));
         for (int i = 0; i < blocks; i++) {
             const auto &l = layers[i];
@@ -505,13 +621,16 @@ struct Engine::Impl {
             if (!cache_only) mat.run(l.q, a, n);
             mat.run(l.k, b, n);
             mat.run(l.v, c, n);
-            // Graph replay uses the device position and always accesses the
-            // authoritative cache directly. Only uncaptured prefill stages KV.
-            const bool stage = cache_stage && i >= gpu_caches && n > verify_max && !cache_only;
-            if (stage) transfer_cache(l.cache, 0, pos, true);
+            const bool stage = cache_stage && l.host_cache && !cache_only && (pipeline || n > verify_max);
+            if (stage) {
+                if (pipeline)
+                    check(cudaStreamWaitEvent(s, res.kv_ready));
+                else
+                    transfer_cache(l.cache, 0, pos, true);
+            }
             if (!cache_only && n <= verify_max && cfg.kv == 16) {
-                attention_packed(a, b, c, l.qn, l.kn, l.cache, cfg.context, dev_pos, work, mat.quant, n, s,
-                                 rope_offset, image ? image_pos : nullptr, sibling);
+                attention_packed(a, b, c, l.qn, l.kn, stage ? cache_stage : l.cache, cfg.context, dev_pos, work,
+                                 mat.quant, n, s, rope_offset, image ? image_pos : nullptr, sibling);
             } else {
                 attention(cache_only ? nullptr : a, b, c, l.qn, l.kn, stage ? cache_stage : l.cache, cfg.context,
                           cfg.kv, dev_pos, work, cache_only ? nullptr : mix, n, s, rope_offset,
@@ -519,6 +638,10 @@ struct Engine::Impl {
                 if (stage) transfer_cache(l.cache, pos, n, false);
                 if (cache_only) break;
                 mat.prepare(mix, l.proj.width, n);
+            }
+            if (stage && pipeline) {
+                write_kv_rows(l.cache, cache_stage, cfg.context, dev_pos, n, s);
+                if (++staged < blocks - gpu_caches) prefetch_kv(staged);
             }
             mat.run(l.proj, x, n, true);
             mat.norm_prepare(x, l.post, norm, n);
@@ -604,6 +727,15 @@ struct Engine::Impl {
         check(cudaMemcpyAsync(x, emb_cpu, n * hidden * 4, cudaMemcpyHostToDevice, s));
         if (eagle) eagle->begin(pos);
         const int outputs = verify ? n : int(project);
+        // The captured copy width covers the live prefix. Recapture only
+        // at 512-row boundaries instead of transferring unused long contexts.
+        if (outputs == n && cache_stage && cfg.context > initial_context) {
+            const int width = std::min(cfg.context, ((pos / 512) + 1) * 512);
+            if (graph_rows != width) {
+                res.clear_graphs();
+                graph_rows = width;
+            }
+        }
         if (cfg.graphs && outputs == n) {
             // Captured RoPE offsets are scalar kernel arguments.
             if (graph_offset != rope_offset) {
@@ -633,7 +765,7 @@ struct Engine::Impl {
 
 Engine::Engine(const std::string &path, Config cfg) : impl(std::make_unique<Impl>(path, cfg)) {}
 Engine::~Engine() = default;
-void Engine::reset() { impl->reset(); }
+void Engine::reset(int required) { impl->reset(required); }
 int Engine::position() const { return impl->pos; }
 std::vector<int> Engine::consume(std::span<const int> tokens, bool project, bool verify, bool sibling) {
     return impl->consume(tokens, project, verify, sibling);

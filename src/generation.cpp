@@ -79,7 +79,8 @@ void generate(Engine &engine, const Tokenizer &tok, const Options &o, const Toke
         if (cancelled && cancelled->load()) throw std::runtime_error("Cancelled");
     };
     out.input_tokens = int(prefix.size() + image.positions.size() / 3 + prompt.size());
-    engine.reset();
+    check_cancel();
+    engine.reset(out.input_tokens + o.count - 1);
     Tokens history = prompt;
     Lookup lookup{history, {}};
     Phase prefill{out.prefill};

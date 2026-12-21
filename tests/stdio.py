@@ -91,7 +91,7 @@ def run(build, fast, skip_vision):
     prompt = (ROOT / "tests/prompts/prose.txt").read_text()
     # Finish the standalone reference first so both models never occupy the GPU together.
     baseline = subprocess.check_output([binary, *options, "-p", prompt], cwd=ROOT)
-    with Worker(*options, *(["--fast"] if fast else []), binary=binary) as worker:
+    with Worker(*options, "--ctx-limit", "1024", *(["--fast"] if fast else []), binary=binary) as worker:
         def greedy(request_id):
             reply = verify(worker.generate(request_id, prompt, temperature=0), "length")
             check(reply["output_tokens"] == 24 and reply["timing"]["image_ms"] == 0, reply)

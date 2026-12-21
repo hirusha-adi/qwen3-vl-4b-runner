@@ -14,7 +14,7 @@ using namespace qvl;
 
 void usage() {
     std::cout << R"(qvl - Qwen3-VL-4B-Instruct text and image inference on CUDA
-  --stdio             persistent JSON Lines worker (default context 2048)
+  --stdio             persistent JSON Lines worker (initial context 2048, 1024 with --fast)
   -m, --model PATH    default models/Qwen3-VL-4B-Instruct-Q4_K_M.gguf
   --image PATH        attach one image before the user message
   --mmproj PATH       vision projector (default models/mmproj-F16.gguf)
@@ -22,7 +22,9 @@ void usage() {
   -f, --file PATH     read prompt from disk
   -n, --tokens N      max output tokens (default 128)
   --raw               complete text without the Qwen chat template
-  -c, --ctx N         context capacity (default prompt + requested output)
+  -c, --ctx N         initial context capacity, grows to fit each request
+  --ctx-limit N       hard cap on total KV rows (default 262144)
+  --kv-offload        use system RAM for KV growth even with spare VRAM
   --kv 16             FP16 key and value cache (always enabled)
   --batch N           prompt chunk size 1..512 (default adaptive)
   --reserve N         free VRAM target in MiB (640, or 320 with --fast)
@@ -56,6 +58,10 @@ Options parse(int argc, char **argv) {
         };
         if (opt == "--stdio")
             o.stdio = true;
+        else if (opt == "--kv-offload")
+            o.cfg.kv_offload = true;
+        else if (opt == "--ctx-limit")
+            o.cfg.context_limit = number(1, 262144);
         else if (opt == "--model" || opt == "-m")
             o.model = next();
         else if (opt == "--compact")
@@ -123,11 +129,13 @@ Options parse(int argc, char **argv) {
         if (explicit_draft) throw std::runtime_error("--eagle requires at least one proposal");
         o.cfg.draft = 2;
     }
+    if (o.explicit_context && o.cfg.context > o.cfg.context_limit)
+        throw std::runtime_error("--ctx cannot exceed --ctx-limit");
     if (o.stdio) {
         if (o.raw || o.bench || o.depth || !o.ids.empty() || !o.logits.empty() || !o.prompt.empty() ||
             !o.file.empty() || !o.image.empty())
             throw std::runtime_error("--stdio accepts prompts and images only through JSON Lines");
-        if (!o.explicit_context) o.cfg.context = 2048;
+        if (!o.explicit_context) o.cfg.context = std::min(o.cfg.fast ? 1024 : 2048, o.cfg.context_limit);
         if (!o.fixed_batch) o.cfg.batch = 512;
         o.cfg.image = true; // Allocate image scratch once, even if the first request is text.
         return o;
@@ -172,8 +180,8 @@ int main(int argc, char **argv) try {
     }
     const size_t prompt_size = prefix.size() + image.positions.size() / 3 + prompt.size();
     const auto required = prompt_size + o.count - 1;
-    if (!o.explicit_context && required <= 262144) o.cfg.context = int(required);
-    if (required > size_t(o.cfg.context)) throw std::runtime_error("Prompt plus output exceeds the context");
+    if (required > size_t(o.cfg.context_limit)) throw std::runtime_error("Prompt plus output exceeds --ctx-limit");
+    if (!o.explicit_context) o.cfg.context = std::min(o.cfg.fast ? 1024 : 2048, int(required));
     if (!o.fixed_batch) o.cfg.batch = prompt_size <= 64 ? 8 : std::min<int>(512, prompt_size);
     if (o.cfg.draft && o.cfg.batch < o.cfg.draft + 1)
         throw std::runtime_error("Increase --batch to cover --draft + 1");
@@ -188,6 +196,7 @@ int main(int argc, char **argv) try {
     std::fprintf(stderr, "load=%.2f s context=%d kv=%d batch=%d graphs=%d draft=%d predictor=%s\n", elapsed(start),
                  o.cfg.context, o.cfg.kv, o.cfg.batch, int(o.cfg.graphs), o.cfg.draft, mode);
     if (o.bench) {
+        engine.reset(int(required));
         engine.consume(std::span(prompt).first(1), true);
         if (o.cfg.batch > 8 && prompt.size() > 1)
             engine.consume(std::span(prompt).first(std::min<size_t>(o.cfg.batch, prompt.size() - 1)), false);

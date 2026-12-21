@@ -188,13 +188,13 @@ void infer(const Options &defaults, const Task &task, Response &reply, const Tok
     if (o.cfg.image) prefix = tok.encode("<|im_start|>user\n<|vision_start|>");
     const auto text_tokens = prefix.size() + prompt.size();
     const auto required = text_tokens + o.count - 1;
-    if (required > size_t(o.cfg.context))
-        throw std::invalid_argument("Prompt plus max_tokens exceeds the worker context");
+    if (required > size_t(o.cfg.context_limit))
+        throw std::invalid_argument("Prompt plus max_tokens exceeds the worker context limit");
     if (task.cancelled) return;
     if (o.cfg.image) {
         const auto start = Clock::now();
         try {
-            image = vision.encode(o.image, o.cfg.context - int(required), &task.cancelled);
+            image = vision.encode(o.image, o.cfg.context_limit - int(required), &task.cancelled);
         } catch (...) {
             reply.image_seconds = elapsed(start);
             throw;
@@ -229,6 +229,9 @@ int worker(const Options &o) {
             reply.error = e.what();
         }
         inbox.finish();
+        // A discarded request should not leave its extra pinned pages or
+        // GPU allocations attached to an idle worker.
+        if (task->cancelled || !reply.error.empty()) engine.reset();
         // A text token limit may split a UTF-8 character. Keep the transport
         // valid, even in this case. Structured text has already passed strict parsing.
         std::cout << reply.serialize(*task).dump(-1, ' ', false, Json::error_handler_t::replace) << '\n'

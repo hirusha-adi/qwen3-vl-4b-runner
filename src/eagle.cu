@@ -7,6 +7,7 @@
 #include <cuda_fp16.h>
 #include <algorithm>
 #include <bit>
+#include <stdexcept>
 #include <vector>
 
 namespace qvl {
@@ -135,6 +136,8 @@ __global__ void runner_up(const float *logits, int *ids) {
 struct Eagle::Impl {
     Storage mem;
     cudaStream_t s;
+    const int base_capacity;
+    void *base_cache;
     int capacity;
     std::vector<int> tokens;
     Q8 fc, q, k, v, o, gate, up, down, head;
@@ -146,7 +149,8 @@ struct Eagle::Impl {
     int pending = -1, predicted = -1;
     int choice[3]{};
 
-    Impl(const std::string &path, int ctx, int batch, cudaStream_t stream) : s(stream), capacity(ctx) {
+    Impl(const std::string &path, int ctx, int batch, cudaStream_t stream)
+        : s(stream), base_capacity(ctx), capacity(ctx) {
         EagleWeights model(path);
         tokens = std::move(model.tokens);
         constexpr size_t chunk = 4 * 1024 * 1024;
@@ -198,10 +202,12 @@ struct Eagle::Impl {
         value = mem.allocate<float>(tile * K);
         mix = mem.allocate<float>(Q);
         scores = mem.allocate<float>(V);
+        // Only single-token predictions use query scratch. At batch one
+        // its size is independent of the active cache capacity.
         work = mem.allocate<float>(attn_work_floats(ctx, 1));
         ids = mem.allocate<int>(257);
         position = mem.allocate<int>(1);
-        cache = mem.allocate<char>(kv_bytes(ctx, 16));
+        base_cache = cache = mem.allocate<char>(kv_bytes(ctx, 16));
         check(cudaStreamSynchronize(s));
     }
     void prepare(const float *x, int width, int n) { quantize<<<n * width / 256, 256, 0, s>>>(x, act); }
@@ -284,7 +290,13 @@ struct Eagle::Impl {
 Eagle::Eagle(const std::string &path, int context, int batch, cudaStream_t stream)
     : impl(std::make_unique<Impl>(path, context, batch, stream)) {}
 Eagle::~Eagle() = default;
-void Eagle::reset() { impl->pending = impl->predicted = -1; }
+void Eagle::reset(void *extended_cache, int extended_capacity) {
+    if (extended_cache && (extended_capacity < impl->base_capacity || extended_capacity > 262144))
+        throw std::invalid_argument("Invalid extended EAGLE-3 cache capacity");
+    impl->cache = extended_cache ? extended_cache : impl->base_cache;
+    impl->capacity = extended_cache ? extended_capacity : impl->base_capacity;
+    impl->pending = impl->predicted = -1;
+}
 void Eagle::begin(int pos) {
     impl->settle(pos);
     impl->pending = pos;

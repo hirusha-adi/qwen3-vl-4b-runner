@@ -10,6 +10,8 @@ namespace qvl {
 struct Image;
 struct Config {
     int context = 4096;
+    int context_limit = 262144;
+    bool kv_offload = false;
     static constexpr int kv = 16;
     int batch = 256;
     int reserve = 640; // MiB for desktop and lazy runtime allocations
@@ -27,7 +29,7 @@ class Engine {
   public:
     Engine(const std::string &path, Config config);
     ~Engine();
-    void reset();
+    void reset(int required = 0);
     // Process a chunk. A verify chunk returns the greedy next IDs for all
     // inputs. Ordinary prefill can skip the expensive vocabulary projection.
     std::vector<int> consume(std::span<const int> tokens, bool project, bool verify = false, bool sibling = false);

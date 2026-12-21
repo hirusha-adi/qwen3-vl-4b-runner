@@ -13,7 +13,9 @@ class Eagle {
   public:
     Eagle(const std::string &path, int context, int batch, cudaStream_t stream);
     ~Eagle();
-    void reset();
+    // Begin a new request. The caller owns any extended FP16 cache and
+    // keeps it alive until the stream finishes. Null restores the original.
+    void reset(void *extended_cache = nullptr, int extended_capacity = 0);
     void begin(int pos);
     void capture(int layer, const float *x, int n);
     // Keep the alternate row when the verifier selects the runner-up.
