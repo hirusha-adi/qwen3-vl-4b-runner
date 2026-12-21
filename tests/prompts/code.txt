@@ -1,0 +1,1 @@
+Write a complete Python program to search a directory of plain text files for a phrase and print matching lines with context and line numbers. Explain your choices.

@@ -24,7 +24,7 @@ def report(name, trials):
           f"decode={median(decode):.2f} tok/s", flush=True)
 
 
-def native(cmd, repeats):
+def native(cmd, repeats, label=None):
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     for line in proc.stdout.splitlines():
         if line.startswith(("run=", "load=")) or "weights GPU" in line or "offloaded" in line:
@@ -32,7 +32,7 @@ def native(cmd, repeats):
     trials = [(float(p), float(d)) for p, d in RUN.findall(proc.stdout)]
     if proc.returncode or len(trials) != repeats:
         raise SystemExit(f"{cmd[0]} failed or returned unexpected token counts\n{proc.stdout}")
-    report(cmd[0].name, trials)
+    report(label or cmd[0].name, trials)
 
 
 def api(route, body=None):
@@ -89,6 +89,7 @@ def main():
     parser.add_argument("--bin-dir", type=Path, default=ROOT / "build/bin")
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--kv", choices=("16",), default="16", help="FP16 cache for both engines")
+    parser.add_argument("--fast", action="store_true", help="Also measure adaptive drafting on the same prompt")
     parser.add_argument("--skip-ollama", action="store_true")
     args = parser.parse_args()
     if not 1 <= args.repeats <= 100:
@@ -97,8 +98,13 @@ def main():
     raw = "<|im_start|>user\n" + PROMPT.read_text(encoding="utf-8") + "<|im_end|>\n<|im_start|>assistant\n"
     with tempfile.TemporaryDirectory(prefix="qvl-bench-") as tmp:
         path = Path(tmp) / "prompt.ids"
-        native([args.bin_dir / "qvl", "-m", MODEL, "--raw", "-p", raw, "--ids", path, "--kv", args.kv,
-                "-c", "2048", "--batch", "512", "-n", "129", "--bench", str(args.repeats)], args.repeats)
+        command = [args.bin_dir / "qvl", "-m", MODEL, "--raw", "-p", raw, "--kv", args.kv,
+                   "-c", "2048", "--batch", "512", "-n", "129", "--bench", str(args.repeats)]
+        if args.fast:
+            command.extend(["--reserve", "320"])
+        native(command + ["--ids", path], args.repeats)
+        if args.fast:
+            native(command + ["--fast"], args.repeats, "qvl --fast")
         ids = list(map(int, path.read_text().split()))
         if len(ids) != 512:
             raise SystemExit(f"Expected 512 prompt IDs, got {len(ids)}")
