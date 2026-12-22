@@ -2,7 +2,7 @@
 
 `qvl` runs one text or image prompt at a time on a CUDA GPU. It uses [Unsloth Qwen3-VL-4B-Instruct Q4_K_M](https://huggingface.co/unsloth/Qwen3-VL-4B-Instruct-GGUF/tree/main), the matching F16 vision projector and an FP16 key/value cache. The runner loads the published GGUF directly. It rejects lossy repacks and reduced-precision cache settings.
 
-**Use `--fast` for verified generation.** A [small EAGLE-3 helper](https://huggingface.co/taobao-mnn/Qwen3-VL-4B-Instruct-Eagle3) suggests possible next tokens. Qwen checks them together and chooses every token that reaches the output. When the helper is unsure, Qwen can check two alternatives at the same position. Long repeated passages can be copied from earlier text and verified in one pass.
+**Use `--fast` for verified generation.** A [small EAGLE-3 helper](https://huggingface.co/taobao-mnn/Qwen3-VL-4B-Instruct-Eagle3) suggests possible next tokens. Qwen checks them together and chooses every token that reaches the output. When the helper is unsure, Qwen can check two alternatives at the same position. Long repeated passages can be copied from earlier text and verified in one pass. See [how qvl increases tokens per second](#how-qvl-increases-tokens-per-second).
 
 On a shared **RTX 5060 8 GB**, all six tasks had median decode rates above 180 tokens/s. Each cell below is the median of three separate runs. All 18 accelerated outputs matched the ordinary greedy output byte for byte. The first three tests compare prefixes. The last three also validate the complete requested result.
 
@@ -117,6 +117,41 @@ Qwen3-VL-4B-Instruct has 4.02 billion parameters in the language GGUF. Its 36 fu
 | 262,144 | 36,864 MiB |
 
 These figures exclude weights, workspace and the image encoder. The maximum context is a model limit. Available memory can impose a smaller practical limit.
+
+## How qvl increases tokens per second
+
+Reading all the weights once per token at 180 tokens/s would use [roughly the RTX 5060's entire memory bandwidth](docs/performance.md#why-drafting-matters). Checking several tokens together lets them share those reads. On the [weather prompt](docs/experiments.md#which-proposals-helped), Qwen accepted 95 proposals and generated 256 timed tokens in 161 passes with `--fast`.
+
+### More tokens per pass
+
+- **Speculative decoding.** Qwen checks the last emitted token and all proposals in one pass. It emits the matching prefix plus its own next token. Rejected guesses still cost time.
+- **History lookup.** `--draft 7` alone indexes token pairs in the prompt and output. Matches of 2–3, 4–5 or 6+ tokens allow up to one, three or seven proposals respectively. If Qwen accepts none, lookup pauses for two steps.
+- **Adaptive EAGLE-3 drafting.** `--fast` uses history when at least six tokens match and there is room for four proposals. Otherwise a one-layer helper uses Qwen's hidden states to predict up to three tokens. Its [confidence thresholds](docs/architecture.md#adaptive-verification-with---fast) favor two alternatives at the same position for a close call and longer chains for clear winners. `--eagle PATH` alone uses a fixed chain of two by default.
+- **Quantized helper.** The [helper](src/eagle.cu) uses 8-bit weights and inputs, CUDA DP4A integer dot products and tiles of up to eight rows. It picks the two best candidates from 32,000 tokens on the GPU. Qwen still scores its full vocabulary.
+- **KV cache reuse.** Qwen keeps the FP16 keys and values for the accepted prefix and overwrites rejected rows on the next step. If the second choice wins, one CUDA kernel moves its KV row across all 36 layers. The helper skips work for tokens it already cached.
+
+### Less work per decode step
+
+- **Quantized projections.** [CUDA kernels](src/projection.cu) specialize for one to eight rows. Each warp reuses the original GGUF weight blocks across verification rows and multiplies them by temporary Q8_1 activations.
+- **Fused kernels.** Combining RMS normalization with Q8_1 packing saves [73 kernel launches per single-token step](docs/experiments.md#blackwell-experiments). Projections also add residuals directly and combine matching Q4_K gate and up projections with the SwiGLU activation.
+- **Grouped-query attention.** [Attention](src/attention.cu) combines query/key normalization, rotary embeddings and KV writes. Four query heads share each KV read. Parallel online softmax scans the active prefix, stores maxima and sums together and packs the result directly for the next projection.
+- **CUDA Graphs.** The [engine](src/engine.cpp) replays a captured sequence of GPU operations for each verification width and branch layout, reducing CPU launch overhead.
+- **GPU token selection.** Greedy decoding uses GPU argmax and returns just the winning token IDs. At zero temperature the [JSON sampler](src/sampling.cpp) fetches full scores and searches alternatives only if the winner fails the schema.
+- **Background sampling.** At positive temperatures a CPU thread fills alternating buffers with Gumbel noise while the GPU runs. Only positions on the accepted path consume random draws.
+
+### Fewer transfers when VRAM is tight
+
+- **Memory placement.** qvl preallocates scratch space, grows the FP16 cache into spare VRAM before using pinned RAM and dequantizes only the selected input embedding rows on the CPU. Separate thresholds for moving vocabulary pages out of VRAM and back prevent frequent swaps.
+- **Asynchronous transfers.** Two alternating buffers let the GPU fetch feed-forward weights while it computes. For extended contexts, a separate stream can prefetch KV layers from RAM. The engine rounds prefix transfers up to 512-row boundaries and writes back only new rows. Offloaded vocabulary pages use spare attention workspace for GPU scoring.
+- **Helper memory reuse.** When [transfers compete for bandwidth](docs/overflow.md#competing-weight-and-cache-transfers), `--fast` can pause EAGLE-3 and use its 221 MiB GPU buffer for frequently transferred weights and extra KV layers. History drafting continues.
+
+### Faster prompt processing and startup
+
+These reduce time to the first token. The decode rates above exclude this work.
+
+- **Batched prefill.** qvl sizes chunks to the prompt. Above eight rows it uses tiled FP16 cuBLAS multiplication with FP32 accumulation. At 16 rows or more, attention uses Tensor Cores. A spilled KV layer can be staged once per chunk.
+- **Skipped computation.** On chunks that need no prediction, the last layer writes only keys and values. Only the final prompt row needs vocabulary scores.
+- **Model loading and reuse.** The [persistent worker](#repeated-requests-from-python) reuses the model, tokenizer, buffers and image projector across requests while resetting conversation state. The one-shot CLI frees the projector before loading Qwen. OpenSSL speeds up helper verification when available.
 
 ## Check correctness and speed
 
